@@ -124,10 +124,14 @@ pub fn random_genome(
     let arrangement = random_arrangement(rng);
 
     // Build a balanced 3-to-4 voice studio ensemble (Melody + Harmony + Bass/Rhythm + optional Atmosphere).
+    // Never duplicate MelodicMotif in the same genome so voices harmonize cleanly instead of clashing.
     let num_voices = rng.range_usize(3, 5);
-    let mut voices = Vec::with_capacity(num_voices);
+    let mut voices: Vec<VoiceSpec> = Vec::with_capacity(num_voices);
     for v_idx in 0..num_voices {
-        let mut v = random_voice(v_idx, n_src, taste, rng);
+        let allow_mel = !voices
+            .iter()
+            .any(|v| matches!(v.generator, GeneratorNode::MelodicMotif { .. }));
+        let mut v = random_voice(v_idx, n_src, allow_mel, taste, rng);
         if v_idx == 1 && rng.chance(0.22) {
             // Subtle breathing sidechain from rhythm/bass when present
             v.sidechain_from = Some(2.min(num_voices - 1));
@@ -200,11 +204,12 @@ pub fn random_genome(
 fn random_voice(
     v_idx: usize,
     num_sources: usize,
+    allow_melodic_motif: bool,
     taste: &TasteProfile,
     rng: &mut DeterministicRng,
 ) -> VoiceSpec {
     let source_id = rng.range_usize(0, num_sources.max(1));
-    let generator = random_generator(v_idx, num_sources, taste, rng);
+    let generator = random_generator(v_idx, num_sources, allow_melodic_motif, taste, rng);
     let role = VoiceRole::infer_from_generator(&generator);
     let stem = match generator {
         GeneratorNode::BeatSlicer { .. } => *rng
@@ -223,15 +228,30 @@ fn random_voice(
             .unwrap_or(&StemKind::Harmonic),
     };
 
-    // Keep bass clean (0-1 gentle effect); melodic/harmony/atmosphere get 1-2 lush effects.
+    // Keep bass clean (0-1 gentle effect); melodic/harmony/atmosphere get 1-2 lush effects (never stacked SVFs!).
     let fx_count = if role == VoiceRole::Bass {
         rng.range_usize(0, 2)
     } else {
         rng.range_usize(1, 3)
     };
-    let mut chain = Vec::with_capacity(fx_count);
+    let mut chain: Vec<EffectNode> = Vec::with_capacity(fx_count);
     for _ in 0..fx_count {
-        chain.push(random_effect(role, taste, rng));
+        let has_svf = chain
+            .iter()
+            .any(|e| matches!(e, EffectNode::SvfFilter { .. }));
+        let mut fx = random_effect(role, taste, rng);
+        if has_svf && matches!(fx, EffectNode::SvfFilter { .. }) {
+            fx = EffectNode::TempoDelay {
+                delay_beats_l: 0.5,
+                delay_beats_r: 0.75,
+                feedback: rng.range_f32(0.22, 0.44),
+                damping_hz: rng.log_range_f32(2200.0, 5600.0),
+                ping_pong: true,
+                mix: rng.range_f32(0.16, 0.34),
+                locked: false,
+            };
+        }
+        chain.push(fx);
     }
 
     let macro_curve = random_macro_curve(rng);
@@ -241,11 +261,11 @@ fn random_voice(
         _ => rng.range_f32(-0.48, 0.48),
     };
     let gain_db = match role {
-        VoiceRole::Melody => rng.range_f32(-2.0, 1.5),
-        VoiceRole::Harmony => rng.range_f32(-3.5, 0.5),
-        VoiceRole::Bass => rng.range_f32(-3.5, 0.0),
-        VoiceRole::Rhythm => rng.range_f32(-4.0, 0.0),
-        VoiceRole::Atmosphere => rng.range_f32(-5.5, -1.0),
+        VoiceRole::Melody => rng.range_f32(-3.0, -0.5),
+        VoiceRole::Harmony => rng.range_f32(-1.5, 1.0),
+        VoiceRole::Bass => rng.range_f32(-2.5, 0.0),
+        VoiceRole::Rhythm => rng.range_f32(-3.0, 0.0),
+        VoiceRole::Atmosphere => rng.range_f32(-3.5, -0.5),
     };
 
     VoiceSpec {
@@ -280,6 +300,7 @@ fn weighted_pick_idx(weights: &[f32], rng: &mut DeterministicRng) -> usize {
 fn random_generator(
     v_idx: usize,
     num_sources: usize,
+    allow_melodic_motif: bool,
     taste: &TasteProfile,
     rng: &mut DeterministicRng,
 ) -> GeneratorNode {
@@ -295,34 +316,36 @@ fn random_generator(
         "chord_weaver",
         "bass_groove",
     ];
-    // Strongly favor melodic, harmonic, and clean bass voices over industrial glitch/noise!
-    let mut weights = [0.45f32, 0.85, 0.90, 0.80, 0.90, 0.60, 0.45, 1.95, 1.75, 1.55];
+    // Strongly favor melodic, lush chord, source-DNA granular/varispeed, and clean bass voices!
+    let mut weights = [0.65f32, 0.85, 1.15, 0.90, 0.90, 0.55, 0.40, 1.85, 2.05, 1.55];
     match v_idx {
         0 => {
-            // Slot 0: Primary Melodic Hook / Lead
-            weights[7] *= 2.4; // MelodicMotif
+            // Slot 0: Primary Melodic Hook / Singing Theme
+            weights[7] *= 2.2; // MelodicMotif
             weights[4] *= 1.3; // ModalResonator
-            weights[1] *= 0.6;
+            weights[8] *= 1.3; // ChordWeaver
+            weights[1] *= 0.5;
         }
         1 => {
-            // Slot 1: Warm Harmonic Bed / Chords / Atmosphere
-            weights[8] *= 2.4; // ChordWeaver
-            weights[3] *= 1.3; // SpectralStretch
-            weights[2] *= 1.3; // GranularCloud
+            // Slot 1: Warm Harmonic Bed / Chords / Source-DNA Cloud
+            weights[8] *= 2.8; // ChordWeaver
+            weights[2] *= 1.6; // GranularCloud
+            weights[3] *= 1.4; // SpectralStretch
+            weights[0] *= 1.2; // DirectVarispeed (keeps unmistakable source DNA!)
         }
         2 => {
             // Slot 2: Clean Melodic Bass / Organic Groove Anchor
-            weights[9] *= 2.2; // BassGroove
+            weights[9] *= 2.3; // BassGroove
             weights[1] *= 1.5; // BeatSlicer
-            weights[6] *= 0.9; // SubHarmonicPulse
+            weights[6] *= 0.8; // SubHarmonicPulse
         }
         _ => {
-            // Slot 3+: Counter-melody, organic percussion, or ethereal DNA halo
-            weights[1] *= 1.4;
-            weights[2] *= 1.4;
-            weights[3] *= 1.3;
-            weights[5] *= 1.1;
-            weights[7] *= 1.2;
+            // Slot 3+: Organic percussion, warm chords, or ethereal source-DNA halo
+            weights[1] *= 1.3;
+            weights[2] *= 1.6;
+            weights[3] *= 1.5;
+            weights[0] *= 1.3;
+            weights[8] *= 1.4;
         }
     }
     for (i, name) in base_names.iter().enumerate() {
@@ -330,8 +353,33 @@ fn random_generator(
             weights[i] *= bias;
         }
     }
+    if !allow_melodic_motif {
+        // Hard-prevent two competing MelodicMotif voices in the same genome!
+        weights[7] = 0.0;
+    }
 
-    match weighted_pick_idx(&weights, rng) {
+    let picked = {
+        let sum: f32 = weights.iter().map(|&w| w.max(0.0)).sum();
+        if sum <= 1e-6 {
+            8
+        } else {
+            let mut t = rng.f32() * sum;
+            let mut idx = 8;
+            for (i, &w) in weights.iter().enumerate() {
+                if w <= 0.0 {
+                    continue;
+                }
+                t -= w;
+                if t <= 0.0 {
+                    idx = i;
+                    break;
+                }
+            }
+            idx
+        }
+    };
+
+    match picked {
         0 => {
             let rates = [0.5f32, 0.75, 0.8909, 1.0, 1.1225, 1.3348, 1.5];
             GeneratorNode::DirectVarispeed {
@@ -402,13 +450,13 @@ fn random_generator(
         },
         7 => GeneratorNode::MelodicMotif {
             steps: *rng.choose(&[8usize, 16, 16]).unwrap_or(&16),
-            density: rng.range_f32(0.42, 0.76),
-            octave: *rng.choose(&[-1i8, 0, 0, 1]).unwrap_or(&0),
+            density: rng.range_f32(0.40, 0.72),
+            octave: *rng.choose(&[-1i8, 0, 0, 0]).unwrap_or(&0),
             motif_seed: rng.next_u64(),
-            source_timbre_blend: rng.range_f32(0.20, 0.65),
-            note_decay_secs: rng.range_f32(0.20, 0.72),
-            tone_hz: rng.log_range_f32(950.0, 3200.0),
-            glide_ms: rng.range_f32(0.0, 35.0),
+            source_timbre_blend: rng.range_f32(0.38, 0.68),
+            note_decay_secs: rng.range_f32(0.18, 0.52),
+            tone_hz: rng.log_range_f32(820.0, 2250.0),
+            glide_ms: rng.range_f32(0.0, 8.0),
         },
         8 => GeneratorNode::ChordWeaver {
             voicing_notes: *rng.choose(&[3usize, 4, 4]).unwrap_or(&4),
@@ -444,11 +492,11 @@ fn random_effect(role: VoiceRole, taste: &TasteProfile, rng: &mut DeterministicR
         "dynamic_pump",
         "iterative_drift",
     ];
-    // Favor lush musical space/warmth/modulation; keep industrial/lofi grime subtle & rare!
-    let mut weights = if role == VoiceRole::Bass {
-        [1.2f32, 1.4, 0.05, 0.05, 0.05, 0.15, 0.05, 0.05, 0.6, 0.8, 0.1]
-    } else {
-        [1.25f32, 1.35, 0.55, 1.55, 1.60, 1.35, 0.20, 0.30, 0.85, 0.70, 0.45]
+    // Favor lush musical space/warmth/modulation; keep SVF rare & smooth on Melody to prevent nasal whine!
+    let mut weights = match role {
+        VoiceRole::Bass => [1.1f32, 1.4, 0.05, 0.05, 0.05, 0.15, 0.05, 0.05, 0.6, 0.8, 0.1],
+        VoiceRole::Melody => [0.28f32, 1.45, 0.35, 1.85, 1.80, 1.55, 0.12, 0.22, 0.90, 0.45, 0.40],
+        _ => [0.85f32, 1.40, 0.50, 1.55, 1.65, 1.45, 0.18, 0.28, 0.90, 0.68, 0.45],
     };
     for (i, name) in names.iter().enumerate() {
         if let Some(&b) = taste.operator_biases.get(*name) {
@@ -458,19 +506,22 @@ fn random_effect(role: VoiceRole, taste: &TasteProfile, rng: &mut DeterministicR
 
     match weighted_pick_idx(&weights, rng) {
         0 => EffectNode::SvfFilter {
-            mode: *rng
-                .choose(&[
-                    FilterMode::LowPass,
-                    FilterMode::LowPass,
-                    FilterMode::LowPass,
-                    FilterMode::BandPass,
-                ])
-                .unwrap_or(&FilterMode::LowPass),
-            cutoff_hz: rng.log_range_f32(750.0, 5600.0),
-            resonance: rng.range_f32(0.08, 0.42),
+            mode: match role {
+                VoiceRole::Melody | VoiceRole::Harmony | VoiceRole::Bass => FilterMode::LowPass,
+                _ => *rng
+                    .choose(&[
+                        FilterMode::LowPass,
+                        FilterMode::LowPass,
+                        FilterMode::LowPass,
+                        FilterMode::BandPass,
+                    ])
+                    .unwrap_or(&FilterMode::LowPass),
+            },
+            cutoff_hz: rng.log_range_f32(950.0, 5600.0),
+            resonance: rng.range_f32(0.06, 0.30),
             lfo_rate_beats: *rng.choose(&[2.0f32, 4.0, 8.0, 16.0]).unwrap_or(&4.0),
-            lfo_depth: rng.range_f32(0.10, 0.65),
-            env_follow: rng.range_f32(0.0, 0.55),
+            lfo_depth: rng.range_f32(0.08, 0.55),
+            env_follow: rng.range_f32(0.0, 0.42),
             locked: false,
         },
         1 => EffectNode::TapeWarmth {
@@ -695,7 +746,10 @@ pub fn mutate_genome(
                         }
                     }
                 } else if rng.chance(0.65) {
-                    let new_gen = random_generator(vi, num_sources, taste, rng);
+                    let other_has_mel = g.voices.iter().enumerate().any(|(idx, v)| {
+                        idx != vi && matches!(v.generator, GeneratorNode::MelodicMotif { .. })
+                    });
+                    let new_gen = random_generator(vi, num_sources, !other_has_mel, taste, rng);
                     g.voices[vi].role = Some(VoiceRole::infer_from_generator(&new_gen));
                     g.voices[vi].generator = new_gen;
                 } else {
@@ -705,7 +759,11 @@ pub fn mutate_genome(
         } else {
             // Add or prune an unlocked voice (staying within 2..=4 voices, never touching locked voices!)
             if g.voices.len() < 4 && rng.chance(0.60) {
-                let nv = random_voice(g.voices.len(), num_sources, taste, rng);
+                let allow_mel = !g
+                    .voices
+                    .iter()
+                    .any(|v| matches!(v.generator, GeneratorNode::MelodicMotif { .. }));
+                let nv = random_voice(g.voices.len(), num_sources, allow_mel, taste, rng);
                 g.voices.push(nv);
             } else if g.voices.len() > 2 {
                 let removable: Vec<usize> = g
@@ -741,10 +799,28 @@ fn mutate_effect_chain(
     taste: &TasteProfile,
     rng: &mut DeterministicRng,
 ) {
+    let has_svf = chain
+        .iter()
+        .any(|e| matches!(e, EffectNode::SvfFilter { .. }));
+    let pick_non_dup = |rng: &mut DeterministicRng, forbid_svf: bool| -> EffectNode {
+        let fx = random_effect(role, taste, rng);
+        if forbid_svf && matches!(fx, EffectNode::SvfFilter { .. }) {
+            EffectNode::ChorusPhaser {
+                rate_hz: rng.range_f32(0.22, 1.25),
+                depth_ms: rng.range_f32(1.5, 4.5),
+                feedback: rng.range_f32(-0.15, 0.22),
+                mix: rng.range_f32(0.20, 0.44),
+                locked: false,
+            }
+        } else {
+            fx
+        }
+    };
+
     let action = rng.range_usize(0, 3);
     if action == 0 && chain.len() < max_len {
         let pos = rng.range_usize(0, chain.len() + 1);
-        chain.insert(pos, random_effect(role, taste, rng));
+        chain.insert(pos, pick_non_dup(rng, has_svf));
     } else if action == 1 && !chain.is_empty() {
         let unlocked: Vec<usize> = chain
             .iter()
@@ -753,7 +829,11 @@ fn mutate_effect_chain(
             .map(|(i, _)| i)
             .collect();
         if let Some(&idx) = rng.choose(&unlocked) {
-            chain[idx] = random_effect(role, taste, rng);
+            let other_svf = chain
+                .iter()
+                .enumerate()
+                .any(|(i, e)| i != idx && matches!(e, EffectNode::SvfFilter { .. }));
+            chain[idx] = pick_non_dup(rng, other_svf);
         }
     } else if chain.len() > 1 {
         let unlocked: Vec<usize> = chain
@@ -899,11 +979,11 @@ fn jitter_voice(v: &mut VoiceSpec, num_sources: usize, s: f32, rng: &mut Determi
                 if rng.chance(0.32 * s) {
                     *motif_seed = rng.next_u64();
                 }
-                *density = jitter_f32(*density, 0.36, 0.82, s, rng);
-                *source_timbre_blend = jitter_f32(*source_timbre_blend, 0.15, 0.72, s, rng);
-                *note_decay_secs = jitter_f32(*note_decay_secs, 0.16, 0.88, s, rng);
-                *tone_hz = jitter_f32(*tone_hz, 750.0, 3800.0, s, rng);
-                *glide_ms = jitter_f32(*glide_ms, 0.0, 48.0, s, rng);
+                *density = jitter_f32(*density, 0.36, 0.78, s, rng);
+                *source_timbre_blend = jitter_f32(*source_timbre_blend, 0.35, 0.72, s, rng);
+                *note_decay_secs = jitter_f32(*note_decay_secs, 0.16, 0.60, s, rng);
+                *tone_hz = jitter_f32(*tone_hz, 720.0, 2350.0, s, rng);
+                *glide_ms = jitter_f32(*glide_ms, 0.0, 9.0, s, rng);
             }
             GeneratorNode::ChordWeaver {
                 source_blend,
@@ -955,10 +1035,10 @@ fn jitter_effect(fx: &mut EffectNode, s: f32, rng: &mut DeterministicRng) {
             env_follow,
             ..
         } => {
-            *cutoff_hz = jitter_f32(*cutoff_hz, 480.0, 6500.0, s, rng);
-            *resonance = jitter_f32(*resonance, 0.06, 0.48, s, rng);
-            *lfo_depth = jitter_f32(*lfo_depth, 0.0, 0.85, s, rng);
-            *env_follow = jitter_f32(*env_follow, -0.2, 0.65, s, rng);
+            *cutoff_hz = jitter_f32(*cutoff_hz, 780.0, 6200.0, s, rng);
+            *resonance = jitter_f32(*resonance, 0.06, 0.32, s, rng);
+            *lfo_depth = jitter_f32(*lfo_depth, 0.0, 0.65, s, rng);
+            *env_follow = jitter_f32(*env_follow, -0.1, 0.50, s, rng);
         }
         EffectNode::TapeWarmth {
             drive,
@@ -1115,6 +1195,13 @@ pub fn crossover_genomes(
         }
         if rng.chance(0.5) && !parent_b.voices.is_empty() {
             let pick_b = &parent_b.voices[rng.range_usize(0, parent_b.voices.len())];
+            // Avoid duplicating MelodicMotif across crossover children
+            let already_has_mel = child.voices.iter().enumerate().any(|(idx, v)| {
+                idx != i && matches!(v.generator, GeneratorNode::MelodicMotif { .. })
+            });
+            if already_has_mel && matches!(pick_b.generator, GeneratorNode::MelodicMotif { .. }) {
+                continue;
+            }
             let mut imported = pick_b.clone();
             imported.locked = false;
             imported.generator_locked = false;

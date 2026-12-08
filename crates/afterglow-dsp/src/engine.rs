@@ -120,7 +120,10 @@ fn apply_peaking_eq(buf: &mut StereoBuffer, center_hz: f32, q: f32, gain_db: f32
 fn sculpt_voice_pocket(buf: &mut StereoBuffer, role: VoiceRole) {
     match role {
         VoiceRole::Melody => {
-            apply_biquad_butterworth(buf, 195.0, true);
+            apply_biquad_butterworth(buf, 200.0, true);
+            // Smooth velvet top-end & gentle 2.6 kHz presence tuck so melody sits inside the mix cleanly!
+            apply_biquad_butterworth(buf, 5800.0, false);
+            apply_peaking_eq(buf, 2600.0, 1.05, -2.2);
         }
         VoiceRole::Harmony => {
             apply_biquad_butterworth(buf, 165.0, true);
@@ -323,15 +326,15 @@ pub fn render_genome(
         // Carve clean frequency pockets so bass, chords, melody, and atmosphere never clash into mud!
         sculpt_voice_pocket(&mut vbuf, role);
 
-        // Perceptual loudness leveling matched to studio role targets (fixes loud foreground spikes!).
+        // Perceptual loudness leveling matched to studio role targets (nestles melody warmly inside the song!).
         let p_level = perceptual_voice_level(&vbuf);
         if p_level > 1e-5 {
             let role_target = match role {
-                VoiceRole::Melody => 0.195,
-                VoiceRole::Harmony => 0.175,
+                VoiceRole::Melody => 0.145,
+                VoiceRole::Harmony => 0.190,
                 VoiceRole::Bass => 0.165,
-                VoiceRole::Rhythm => 0.165,
-                VoiceRole::Atmosphere => 0.135,
+                VoiceRole::Rhythm => 0.160,
+                VoiceRole::Atmosphere => 0.155,
             };
             let gain = (role_target / p_level).clamp(0.15, 4.5);
             for i in 0..vbuf.len() {
@@ -339,7 +342,8 @@ pub fn render_genome(
                 vbuf.right[i] *= gain;
             }
         }
-        apply_soft_voice_tamer(&mut vbuf, 0.42);
+        let tamer_thresh = if role == VoiceRole::Melody { 0.34 } else { 0.42 };
+        apply_soft_voice_tamer(&mut vbuf, tamer_thresh);
 
         voice_buffers.push(vbuf);
     }
@@ -375,7 +379,8 @@ pub fn render_genome(
         let vb = &voice_buffers[v_idx];
         let role = voice.effective_role();
         // Clamp per-voice gain offset tightly so no single foreground voice runs away!
-        let base_gain = db_to_lin(voice.gain_db.clamp(-8.0, 2.5)) * voice_headroom;
+        let max_db = if role == VoiceRole::Melody { 0.0 } else { 1.5 };
+        let base_gain = db_to_lin(voice.gain_db.clamp(-7.5, max_db)) * voice_headroom;
         let pan_c = if role == VoiceRole::Bass {
             0.0
         } else {

@@ -427,7 +427,7 @@ fn render_melodic_motif(
     let bar_frames = ((beat_samples * beats_per_bar).round() as usize).max(1024);
     let step_frames = (bar_frames / steps_per_bar).max(128);
 
-    let wt = build_source_dna_wavetable(harm_src, sample_rate, planner, 1.35);
+    let wt = build_source_dna_wavetable(harm_src, sample_rate, planner, 1.85);
     let mut mrng = DeterministicRng::from_seed(motif_seed, "melodic_motif", &[steps_per_bar as u64]);
 
     // Extract rhythmic accent contour from source audio DNA so phrasing relates to the source track!
@@ -511,36 +511,39 @@ fn render_melodic_motif(
     }
 
     let base_midi = (octave.clamp(-1, 1) as i32 + 5) * 12 + (track.meta.key_root as i32); // ~MIDI 48..84
-    let glide_coeff = if glide_ms > 1.0 {
-        (-1.0 / (glide_ms.clamp(2.0, 90.0) * 0.001 * sr)).exp()
+    // Keep glide subtle & micro-smooth (max 10 ms) so melody feels like warm felt keys/harp, never a siren!
+    let glide_coeff = if glide_ms > 0.5 {
+        (-1.0 / (glide_ms.clamp(1.0, 10.0) * 0.001 * sr)).exp()
     } else {
         0.0
     };
-    let atk_step = 1.0 / (0.008 * sr).max(4.0);
-    let decay_coeff = (-1.0 / (note_decay_secs.clamp(0.12, 1.1) * sr)).exp();
-    let base_tone = tone_hz.clamp(620.0, 4400.0);
-    let timbre_blend = source_timbre_blend.clamp(0.10, 0.75);
+    let atk_step = 1.0 / (0.014 * sr).max(6.0);
+    let decay_coeff = (-1.0 / (note_decay_secs.clamp(0.14, 0.65) * sr)).exp();
+    let base_tone = tone_hz.clamp(680.0, 2350.0);
+    let timbre_blend = source_timbre_blend.clamp(0.32, 0.72);
 
     let mut left = vec![0.0f32; target_frames];
     let mut right = vec![0.0f32; target_frames];
 
-    let mut cur_hz = midi_to_hz(base_midi as f32 + global_transpose_st).clamp(180.0, 2600.0);
+    let tonic_hz = midi_to_hz(60.0 + track.meta.key_root as f32 + global_transpose_st).clamp(220.0, 520.0);
+    let mut cur_hz = tonic_hz;
     let mut target_hz = cur_hz;
+    let mut src_read_pos = 0.0f32;
+    let mut src_rate = 1.0f32;
     let mut phase_a = 0.0f32;
     let mut phase_b = 0.0f32;
-    let mut phase_sub = 0.0f32;
     let mut amp_env = 0.0f32;
     let mut filt_env = 0.0f32;
     let mut in_attack = false;
-    let mut cur_vel = 0.8f32;
+    let mut cur_vel = 0.75f32;
     let mut note_pan = 0.0f32;
 
-    // 2-pole Cytomic SVF state for silky resonant synth pluck filter
+    // 2-pole Butterworth-smooth Cytomic LPF (zero harsh resonant peak!)
     let mut ic1_l = 0.0f32;
     let mut ic2_l = 0.0f32;
     let mut ic1_r = 0.0f32;
     let mut ic2_r = 0.0f32;
-    // Clean 200 Hz 1-pole HPF on harmonic source bleed so it stays airy and un-muddy
+    // Clean 220 Hz 1-pole HPF on pitch-tracked harmonic source DNA so it stays airy and un-muddy
     let src_hp_a = (-TAU * 220.0 / sr).exp();
     let mut hp_prev_l = 0.0f32;
     let mut hp_prev_r = 0.0f32;
@@ -568,21 +571,42 @@ fn render_melodic_motif(
                 let chord_deg = arrangement.chord_degree_at(bar_idx) as i32;
                 let total_deg = chord_deg + deg_off;
                 let semi = Arrangement::degree_to_semitones(&rel_scale, total_deg);
-                let midi = (base_midi + semi) as f32 + global_transpose_st;
-                // Keep melody in a singing midrange register (~200 Hz .. 1760 Hz, never shrill or muddy!).
-                let mut hz = midi_to_hz(midi);
-                while hz < 210.0 {
-                    hz *= 2.0;
+                // Keep melody in a warm, cozy singing register (MIDI 56..79 => ~208..784 Hz, never shrill!).
+                let mut midi = (base_midi + semi) as f32 + global_transpose_st;
+                while midi < 56.0 {
+                    midi += 12.0;
                 }
-                while hz > 1550.0 {
-                    hz *= 0.5;
+                while midi > 79.0 {
+                    midi -= 12.0;
+                }
+                let hz = midi_to_hz(midi).clamp(205.0, 820.0);
+                // Only micro-glide small stepwise intervals; cleanly articulate leaps to eliminate siren sweeps!
+                let ratio = (hz / cur_hz.max(60.0)).max(cur_hz.max(60.0) / hz);
+                if ratio > 1.28 {
+                    cur_hz = hz;
                 }
                 target_hz = hz;
+
+                // Pitch-track the real harmonic source stem to this melodic note (wrapped gently into 0.72..1.42x)
+                let mut sr_ratio = hz / tonic_hz;
+                while sr_ratio > 1.42 {
+                    sr_ratio *= 0.5;
+                }
+                while sr_ratio < 0.72 {
+                    sr_ratio *= 2.0;
+                }
+                src_rate = sr_ratio;
+                // Jump to a deterministic musical offset in the source harmonic stem anchored by the motif step
+                let anchor = ((bar_idx * steps_per_bar + step_in_bar) * (harm_src.len() / 32).max(64))
+                    % harm_src.len().max(1);
+                src_read_pos = anchor as f32;
+
                 cur_vel = vel;
+                // Clean natural re-articulation dip so consecutive notes pluck warmly instead of droning
+                amp_env *= 0.25;
                 in_attack = true;
-                filt_env = 1.0;
-                // Subtle musical stereo pan shimmer across notes
-                note_pan = ((step_in_bar as f32 * 0.85).sin() * 0.28).clamp(-0.35, 0.35);
+                filt_env = 0.85;
+                note_pan = ((step_in_bar as f32 * 0.85).sin() * 0.24).clamp(-0.30, 0.30);
             }
         }
 
@@ -596,36 +620,36 @@ fn render_melodic_motif(
         } else {
             amp_env *= decay_coeff;
         }
-        filt_env *= (-1.0 / (0.18 * sr)).exp();
+        filt_env *= (-1.0 / (0.14 * sr)).exp();
 
-        // Dual gently detuned source-DNA wavetables + warm triangle/sine fundamental
+        // Warm electric-piano / felt-keys blend: silky source-colored wavetable + pure warm sine core!
         phase_a = (phase_a + cur_hz / sr).fract();
-        phase_b = (phase_b + (cur_hz * 1.0038) / sr).fract();
-        phase_sub = (phase_sub + (cur_hz * 0.5) / sr).fract();
+        phase_b = (phase_b + (cur_hz * 1.0028) / sr).fract();
+        let sine_core = (TAU * phase_a).sin();
 
-        let osc_l = sample_wavetable(&wt, phase_a) * 0.62
-            + sample_wavetable(&wt, phase_b) * 0.26
-            + (TAU * phase_sub).sin() * 0.12;
-        let osc_r = sample_wavetable(&wt, phase_b) * 0.62
-            + sample_wavetable(&wt, phase_a) * 0.26
-            + (TAU * phase_sub).sin() * 0.12;
+        let osc_l = sample_wavetable(&wt, phase_a) * 0.44
+            + sample_wavetable(&wt, phase_b) * 0.20
+            + sine_core * 0.36;
+        let osc_r = sample_wavetable(&wt, phase_b) * 0.44
+            + sample_wavetable(&wt, phase_a) * 0.20
+            + sine_core * 0.36;
 
-        // Subtle high-passed source harmonic texture gated by melody envelope
-        let si = i % harm_src.len();
-        let raw_sl = harm_src.left[si];
-        let raw_sr = harm_src.right[si];
+        // Pitch-tracked real harmonic source audio woven deeply into the melody note's envelope!
+        let raw_sl = sample_hermite(&harm_src.left, src_read_pos);
+        let raw_sr = sample_hermite(&harm_src.right, src_read_pos);
+        src_read_pos += src_rate;
         hp_out_l = src_hp_a * (hp_out_l + raw_sl - hp_prev_l);
         hp_out_r = src_hp_a * (hp_out_r + raw_sr - hp_prev_r);
         hp_prev_l = raw_sl;
         hp_prev_r = raw_sr;
 
-        let mix_l = (osc_l * (1.0 - timbre_blend * 0.25) + hp_out_l * timbre_blend * 0.42) * amp_env;
-        let mix_r = (osc_r * (1.0 - timbre_blend * 0.25) + hp_out_r * timbre_blend * 0.42) * amp_env;
+        let mix_l = (osc_l * (1.0 - timbre_blend * 0.46) + hp_out_l * timbre_blend * 1.15) * amp_env;
+        let mix_r = (osc_r * (1.0 - timbre_blend * 0.46) + hp_out_r * timbre_blend * 1.15) * amp_env;
 
-        // Warm Cytomic 2-pole pluck filter
-        let fc = (base_tone * bright_mult * (0.65 + 1.35 * filt_env)).clamp(280.0, sr * 0.36);
+        // Velvety Butterworth Cytomic 2-pole LPF (Q = 0.68 — zero nasal peak, warm vintage rolloff!)
+        let fc = (base_tone * bright_mult * (0.62 + 0.85 * filt_env)).clamp(320.0, 3200.0_f32.min(sr * 0.34));
         let g = (PI * fc / sr).tan();
-        let k = 1.0 / 0.85; // warm musical resonance, zero harsh ringing
+        let k = 1.0 / 0.68;
         let a1 = 1.0 / (1.0 + g * (g + k));
         let a2 = g * a1;
         let a3 = g * a2;
@@ -643,8 +667,8 @@ fn render_melodic_motif(
         ic2_r = 2.0 * v2_r - ic2_r;
 
         let pan_a = (note_pan + 1.0) * 0.25 * PI;
-        left[i] = v2_l * pan_a.cos() * 1.15;
-        right[i] = v2_r * pan_a.sin() * 1.15;
+        left[i] = v2_l * pan_a.cos() * 1.05;
+        right[i] = v2_r * pan_a.sin() * 1.05;
     }
 
     StereoBuffer::from_channels(sample_rate, left, right)
@@ -672,7 +696,7 @@ fn render_chord_weaver(
 ) -> StereoBuffer {
     let sr = sample_rate as f32;
     let rel_scale = scale_mode.relative_intervals(&track.meta.dominant_scale, track.meta.key_root);
-    let wt = build_source_dna_wavetable(harm_src, sample_rate, planner, 1.55);
+    let wt = build_source_dna_wavetable(harm_src, sample_rate, planner, 1.78);
 
     let n_tones = voicing_notes.clamp(3, 4);
     let beats_per_chord = arrangement.beats_per_chord.clamp(2.0, 8.0);
@@ -768,8 +792,8 @@ fn render_chord_weaver(
         hp_pl = sl;
         hp_pr = sr_s;
 
-        let xl = acc_l * (1.0 - src_mix * 0.32) + hp_ol * src_mix * 0.52 * pulse_env;
-        let xr = acc_r * (1.0 - src_mix * 0.32) + hp_or * src_mix * 0.52 * pulse_env;
+        let xl = acc_l * (1.0 - src_mix * 0.36) + hp_ol * src_mix * 0.72 * pulse_env;
+        let xr = acc_r * (1.0 - src_mix * 0.36) + hp_or * src_mix * 0.72 * pulse_env;
 
         // Slow warm filter animation across sections
         let lfo = (TAU * (i as f32 / (chord_frames as f32 * 2.0))).sin();

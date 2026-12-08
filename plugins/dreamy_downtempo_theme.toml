@@ -16,20 +16,20 @@ name = "theme_pluck"
 role = "melody"
 source_id = 0
 stem = "harmonic"
-gain_db = 0.0
+gain_db = -1.8
 pan = -0.06
 macro_curve = "steady"
 
 [voices.generator]
 type = "melodic_motif"
 steps = 16
-density = 0.52
+density = 0.50
 octave = 0
 motif_seed = 9001
-source_timbre_blend = 0.38
-note_decay_secs = 0.42
-tone_hz = 2150.0
-glide_ms = 10.0
+source_timbre_blend = 0.50
+note_decay_secs = 0.36
+tone_hz = 1750.0
+glide_ms = 3.0
 
 [[voices.chain]]
 type = "chorus_phaser"
@@ -52,7 +52,7 @@ name = "chord_harp"
 role = "harmony"
 source_id = 0
 stem = "harmonic"
-gain_db = -2.0
+gain_db = 0.0
 pan = 0.20
 macro_curve = "steady"
 

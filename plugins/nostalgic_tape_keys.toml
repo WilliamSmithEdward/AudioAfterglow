@@ -16,7 +16,7 @@ name = "lush_keys"
 role = "harmony"
 source_id = 0
 stem = "harmonic"
-gain_db = -0.5
+gain_db = 0.5
 pan = -0.10
 macro_curve = "steady"
 
@@ -54,20 +54,20 @@ name = "singing_lead"
 role = "melody"
 source_id = 0
 stem = "harmonic"
-gain_db = 0.5
+gain_db = -2.0
 pan = 0.06
 macro_curve = "steady"
 
 [voices.generator]
 type = "melodic_motif"
 steps = 8
-density = 0.64
+density = 0.60
 octave = 0
 motif_seed = 7777
-source_timbre_blend = 0.48
-note_decay_secs = 0.54
-tone_hz = 1650.0
-glide_ms = 24.0
+source_timbre_blend = 0.56
+note_decay_secs = 0.42
+tone_hz = 1450.0
+glide_ms = 5.0
 
 [[voices.chain]]
 type = "tempo_delay"

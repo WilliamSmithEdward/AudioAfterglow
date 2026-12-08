@@ -16,20 +16,20 @@ name = "sunset_melody"
 role = "melody"
 source_id = 0
 stem = "harmonic"
-gain_db = 0.0
+gain_db = -1.8
 pan = 0.04
 macro_curve = "steady"
 
 [voices.generator]
 type = "melodic_motif"
 steps = 16
-density = 0.58
+density = 0.56
 octave = 0
 motif_seed = 4096
-source_timbre_blend = 0.42
-note_decay_secs = 0.38
-tone_hz = 1950.0
-glide_ms = 14.0
+source_timbre_blend = 0.52
+note_decay_secs = 0.34
+tone_hz = 1650.0
+glide_ms = 4.0
 
 [[voices.chain]]
 type = "tempo_delay"
@@ -54,7 +54,7 @@ name = "warm_chords"
 role = "harmony"
 source_id = 0
 stem = "harmonic"
-gain_db = -1.5
+gain_db = 0.2
 pan = -0.14
 macro_curve = "steady"
 

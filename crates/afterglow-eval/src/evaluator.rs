@@ -546,10 +546,10 @@ fn reduce_and_score(
     let avg_slice_focus = slice_focus_acc / MEL_SLICES as f32;
     let distinct_pitch_centers = distinct_dom_mask.count_ones() as f32;
     let pitch_variety = ((distinct_pitch_centers - 1.0) / 4.0).clamp(0.0, 1.0);
-    // Sweet spot for melodic/chord motion: smooth harmonic movement (0.08..0.38) with clear tonal peaks!
-    let move_bell = (-((avg_step_move - 0.18) / 0.16).powi(2)).exp();
-    let melodic_motion = ((0.52 * move_bell + 0.28 * pitch_variety + 0.20 * avg_slice_focus)
-        * (0.30 + 0.70 * harmonic_ratio.sqrt())
+    // Sweet spot for melodic/chord motion: smooth harmonic movement (0.06..0.34) with clear tonal peaks!
+    let move_bell = (-((avg_step_move - 0.14) / 0.18).powi(2)).exp();
+    let melodic_motion = ((0.50 * move_bell + 0.28 * pitch_variety + 0.22 * avg_slice_focus)
+        * (0.34 + 0.66 * harmonic_ratio.sqrt())
         * (1.0 - spectral_flatness * 0.65))
         .clamp(0.0, 1.0);
 
@@ -630,7 +630,7 @@ fn reduce_and_score(
     if stereo_corr < -0.25 {
         reasons.push(RejectReason::PhaseCollapse);
     }
-    if p90_screech_db > 24.0 {
+    if p90_screech_db > 20.5 {
         reasons.push(RejectReason::ResonantScreech);
     }
     if fatigue_ratio > 0.42 && spectral_slope > -1.2 {
@@ -740,20 +740,20 @@ fn reduce_and_score(
     let dynamics_score = (-((crest_db - 10.5) / 5.0).powi(2)).exp() * 0.62
         + (dynamic_spread_db / 8.5).min(1.0) * 0.38;
 
-    // 4. Stereo elegance & anti-screech smoothness
+    // 4. Stereo elegance & anti-screech smoothness (strongly favors silky non-nasal tone!)
     let stereo_score = (-((stereo_width - 0.36) / 0.26).powi(2)).exp() * 0.6
         + (-((stereo_corr - 0.62) / 0.40).powi(2)).exp() * 0.4;
-    let smoothness = (1.0 - ((p90_screech_db - 11.5).max(0.0) / 14.0)).clamp(0.0, 1.0);
+    let smoothness = (1.0 - ((p90_screech_db - 9.0).max(0.0) / 11.5)).clamp(0.0, 1.0);
 
     let musicality_score = (0.22 * balance_score
-        + 0.19 * harmonic_score
-        + 0.18 * melodic_motion
+        + 0.17 * harmonic_score
+        + 0.16 * melodic_motion
         + 0.13 * phrase_return
-        + 0.09 * rhythm_or_ambient
-        + 0.06 * dynamics_score
+        + 0.08 * rhythm_or_ambient
+        + 0.05 * dynamics_score
         + 0.04 * stereo_score
-        + 0.03 * smoothness
-        + 0.06 * dna_sweet_spot)
+        + 0.07 * smoothness
+        + 0.08 * dna_sweet_spot)
         .clamp(0.0, 1.0);
 
     let novelty_gate = if overall_div < 0.14 {
