@@ -1,0 +1,124 @@
+name = "dreamy_downtempo_theme"
+description = "Call-and-response evolving melodic theme combining warm plucked motif, chord-tracking harp resonance, clean bass groove, and soft pulse"
+spawn_weight = 1.9
+tags = ["dreamy", "downtempo", "melodic", "theme"]
+preferred_scale = "natural_minor"
+tempo_mult_choices = [0.875, 1.0]
+
+[arrangement]
+chord_progression = [0, 2, 6, 3]
+beats_per_chord = 4.0
+form = "call_response"
+evolution_depth = 0.68
+
+[[voices]]
+name = "theme_pluck"
+role = "melody"
+source_id = 0
+stem = "harmonic"
+gain_db = 0.0
+pan = -0.06
+macro_curve = "steady"
+
+[voices.generator]
+type = "melodic_motif"
+steps = 16
+density = 0.52
+octave = 0
+motif_seed = 9001
+source_timbre_blend = 0.38
+note_decay_secs = 0.42
+tone_hz = 2150.0
+glide_ms = 10.0
+
+[[voices.chain]]
+type = "chorus_phaser"
+rate_hz = 0.55
+depth_ms = 2.8
+feedback = 0.14
+mix = 0.28
+
+[[voices.chain]]
+type = "tempo_delay"
+delay_beats_l = 0.5
+delay_beats_r = 1.0
+feedback = 0.35
+damping_hz = 4000.0
+ping_pong = true
+mix = 0.25
+
+[[voices]]
+name = "chord_harp"
+role = "harmony"
+source_id = 0
+stem = "harmonic"
+gain_db = -2.0
+pan = 0.20
+macro_curve = "steady"
+
+[voices.generator]
+type = "modal_resonator"
+num_modes = 7
+base_octave = 0
+decay_secs = 0.85
+brightness = 0.54
+strike_drive = 1.25
+detune_cents = 6.0
+dry_exciter_mix = 0.08
+
+[[voices.chain]]
+type = "fdn_reverb"
+room_size = 1.25
+decay = 0.58
+damping_hz = 4600.0
+shimmer_mix = 0.12
+modulation = 0.40
+mix = 0.32
+
+[[voices]]
+name = "pocket_bass"
+role = "bass"
+source_id = 0
+stem = "full"
+gain_db = -1.8
+pan = 0.0
+macro_curve = "steady"
+
+[voices.generator]
+type = "bass_groove"
+octave = 2
+pattern_seed = 5150
+cutoff_hz = 245.0
+decay_secs = 0.26
+melodic_walk = 0.45
+warmth = 1.22
+
+[[voices]]
+name = "organic_brush"
+role = "rhythm"
+source_id = 0
+stem = "percussive"
+gain_db = -3.0
+pan = -0.14
+macro_curve = "steady"
+
+[voices.generator]
+type = "beat_slicer"
+steps = 16
+subdivision_beats = 0.5
+euclidean_pulses = 8
+pattern_seed = 6260
+reverse_chance = 0.05
+pitch_jitter_semitones = 0.0
+slice_fade_ms = 16.0
+stutter_chance = 0.04
+
+[[master_chain]]
+type = "tape_warmth"
+drive = 1.15
+wow_hz = 0.28
+wow_depth_ms = 0.40
+flutter_hz = 5.5
+flutter_depth_ms = 0.08
+hf_rolloff_hz = 13000.0
+asymmetry = 0.02

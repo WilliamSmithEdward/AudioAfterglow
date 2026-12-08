@@ -1,4 +1,4 @@
-use crate::genome::{EffectNode, ScaleMode, VoiceSpec};
+use crate::genome::{Arrangement, EffectNode, ScaleMode, VoiceSpec};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -16,6 +16,8 @@ pub struct MacroPlugin {
     pub preferred_scale: Option<ScaleMode>,
     #[serde(default)]
     pub tempo_mult_choices: Vec<f32>,
+    #[serde(default)]
+    pub arrangement: Option<Arrangement>,
     #[serde(default)]
     pub voices: Vec<VoiceSpec>,
     #[serde(default)]

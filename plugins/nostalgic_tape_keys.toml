@@ -1,0 +1,121 @@
+name = "nostalgic_tape_keys"
+description = "Lush electric-piano-like evolving chord progression with singing vocal-register source melody, tight bassline, and airy halo"
+spawn_weight = 2.0
+tags = ["nostalgic", "melodic", "keys", "warm", "clean"]
+preferred_scale = "source_detected"
+tempo_mult_choices = [0.75, 0.875, 1.0]
+
+[arrangement]
+chord_progression = [0, 3, 5, 4]
+beats_per_chord = 4.0
+form = "build_return"
+evolution_depth = 0.70
+
+[[voices]]
+name = "lush_keys"
+role = "harmony"
+source_id = 0
+stem = "harmonic"
+gain_db = -0.5
+pan = -0.10
+macro_curve = "steady"
+
+[voices.generator]
+type = "chord_weaver"
+voicing_notes = 4
+octave = 0
+source_blend = 0.52
+warmth_hz = 1850.0
+detune_cents = 9.0
+swell_ms = 145.0
+pulse_depth = 0.08
+
+[[voices.chain]]
+type = "tape_warmth"
+drive = 1.28
+wow_hz = 0.45
+wow_depth_ms = 0.95
+flutter_hz = 6.8
+flutter_depth_ms = 0.18
+hf_rolloff_hz = 8800.0
+asymmetry = 0.04
+
+[[voices.chain]]
+type = "fdn_reverb"
+room_size = 1.35
+decay = 0.62
+damping_hz = 4400.0
+shimmer_mix = 0.10
+modulation = 0.45
+mix = 0.30
+
+[[voices]]
+name = "singing_lead"
+role = "melody"
+source_id = 0
+stem = "harmonic"
+gain_db = 0.5
+pan = 0.06
+macro_curve = "steady"
+
+[voices.generator]
+type = "melodic_motif"
+steps = 8
+density = 0.64
+octave = 0
+motif_seed = 7777
+source_timbre_blend = 0.48
+note_decay_secs = 0.54
+tone_hz = 1650.0
+glide_ms = 24.0
+
+[[voices.chain]]
+type = "tempo_delay"
+delay_beats_l = 0.75
+delay_beats_r = 0.5
+feedback = 0.34
+damping_hz = 3400.0
+ping_pong = true
+mix = 0.26
+
+[[voices]]
+name = "warm_bassline"
+role = "bass"
+source_id = 0
+stem = "full"
+gain_db = -1.5
+pan = 0.0
+macro_curve = "steady"
+
+[voices.generator]
+type = "bass_groove"
+octave = 2
+pattern_seed = 3333
+cutoff_hz = 230.0
+decay_secs = 0.32
+melodic_walk = 0.35
+warmth = 1.20
+
+[[voices]]
+name = "airy_dna_halo"
+role = "atmosphere"
+source_id = 0
+stem = "harmonic"
+gain_db = -4.0
+pan = 0.22
+macro_curve = "steady"
+
+[voices.generator]
+type = "spectral_stretch"
+stretch = 4.5
+phase_randomness = 0.78
+shimmer_octave_mix = 0.20
+bin_smear = 2
+offset_ratio = 0.25
+
+[[master_chain]]
+type = "stereo_sculpt"
+width = 1.22
+pan = 0.0
+haas_ms = 0.0
+mono_bass_hz = 145.0

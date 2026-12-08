@@ -2,9 +2,9 @@ use crate::analyze::compute_hpss_stems;
 use crate::effects::apply_effect;
 use crate::generators::render_generator;
 use afterglow_core::audio::db_to_lin;
-use afterglow_core::{DeterministicRng, Genome, SourceBank, SourceStems, StereoBuffer};
+use afterglow_core::{DeterministicRng, Genome, SourceBank, SourceStems, StereoBuffer, VoiceRole};
 use rustfft::FftPlanner;
-use std::f32::consts::PI;
+use std::f32::consts::{PI, TAU};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderMode {
@@ -35,6 +35,209 @@ impl Default for DspContext {
     }
 }
 
+/// Clean 2nd-order Butterworth stereo filter (HPF or LPF) for studio frequency-pocket carving.
+fn apply_biquad_butterworth(buf: &mut StereoBuffer, cutoff_hz: f32, highpass: bool) {
+    let sr = buf.sample_rate as f32;
+    let fc = cutoff_hz.clamp(24.0, sr * 0.44);
+    let w0 = TAU * fc / sr;
+    let cos_w0 = w0.cos();
+    let alpha = w0.sin() / std::f32::consts::SQRT_2;
+
+    let (b0, b1, b2) = if highpass {
+        (
+            (1.0 + cos_w0) * 0.5,
+            -(1.0 + cos_w0),
+            (1.0 + cos_w0) * 0.5,
+        )
+    } else {
+        (
+            (1.0 - cos_w0) * 0.5,
+            1.0 - cos_w0,
+            (1.0 - cos_w0) * 0.5,
+        )
+    };
+    let a0 = 1.0 + alpha;
+    let a1 = -2.0 * cos_w0;
+    let a2 = 1.0 - alpha;
+
+    let (b0, b1, b2, a1, a2) = (b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0);
+
+    for ch in [&mut buf.left, &mut buf.right] {
+        let mut x1 = 0.0f32;
+        let mut x2 = 0.0f32;
+        let mut y1 = 0.0f32;
+        let mut y2 = 0.0f32;
+        for s in ch.iter_mut() {
+            let x0 = *s;
+            let y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+            x2 = x1;
+            x1 = x0;
+            y2 = y1;
+            y1 = y0;
+            *s = y0;
+        }
+    }
+}
+
+/// Peaking EQ (e.g., gentle 180 Hz de-mudding dip when low-mids pile up on the master bus).
+fn apply_peaking_eq(buf: &mut StereoBuffer, center_hz: f32, q: f32, gain_db: f32) {
+    if gain_db.abs() < 0.05 {
+        return;
+    }
+    let sr = buf.sample_rate as f32;
+    let fc = center_hz.clamp(40.0, sr * 0.42);
+    let a = 10.0f32.powf(gain_db / 40.0);
+    let w0 = TAU * fc / sr;
+    let cos_w0 = w0.cos();
+    let alpha = w0.sin() / (2.0 * q.max(0.3));
+
+    let b0 = 1.0 + alpha * a;
+    let b1 = -2.0 * cos_w0;
+    let b2 = 1.0 - alpha * a;
+    let a0 = 1.0 + alpha / a;
+    let a1 = -2.0 * cos_w0;
+    let a2 = 1.0 - alpha / a;
+    let (b0, b1, b2, a1, a2) = (b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0);
+
+    for ch in [&mut buf.left, &mut buf.right] {
+        let mut x1 = 0.0f32;
+        let mut x2 = 0.0f32;
+        let mut y1 = 0.0f32;
+        let mut y2 = 0.0f32;
+        for s in ch.iter_mut() {
+            let x0 = *s;
+            let y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+            x2 = x1;
+            x1 = x0;
+            y2 = y1;
+            y1 = y0;
+            *s = y0;
+        }
+    }
+}
+
+/// Role-based studio frequency carving so voices occupy clean, non-colliding spectral pockets.
+fn sculpt_voice_pocket(buf: &mut StereoBuffer, role: VoiceRole) {
+    match role {
+        VoiceRole::Melody => {
+            apply_biquad_butterworth(buf, 195.0, true);
+        }
+        VoiceRole::Harmony => {
+            apply_biquad_butterworth(buf, 165.0, true);
+        }
+        VoiceRole::Atmosphere => {
+            apply_biquad_butterworth(buf, 215.0, true);
+        }
+        VoiceRole::Rhythm => {
+            apply_biquad_butterworth(buf, 48.0, true);
+            // Slight clean low-mid scoop keeps sliced drums crisp instead of boxy/boomy!
+            apply_peaking_eq(buf, 185.0, 1.1, -2.5);
+        }
+        VoiceRole::Bass => {
+            apply_biquad_butterworth(buf, 34.0, true);
+            apply_biquad_butterworth(buf, 540.0, false);
+            // Keep bass cleanly centered so low end never smears stereo phase.
+            for i in 0..buf.len() {
+                let m = 0.5 * (buf.left[i] + buf.right[i]);
+                buf.left[i] = m;
+                buf.right[i] = m;
+            }
+        }
+    }
+}
+
+/// Compute perceptual loudness proxy (K/mid-presence weighted RMS blended with peak awareness)
+/// so spiky bright foreground voices sit at balanced studio levels instead of blasting over pads!
+fn perceptual_voice_level(buf: &StereoBuffer) -> f32 {
+    if buf.is_empty() {
+        return 0.0;
+    }
+    let sr = buf.sample_rate as f32;
+    let hp_a = (-TAU * 420.0 / sr).exp();
+    let mut hp_prev = 0.0f32;
+    let mut hp_out = 0.0f32;
+
+    let mut sq_raw = 0.0f64;
+    let mut sq_mid = 0.0f64;
+    let mut active_peak = 0.0f32;
+    for i in 0..buf.len() {
+        let m = 0.5 * (buf.left[i] + buf.right[i]);
+        let a = buf.left[i].abs().max(buf.right[i].abs());
+        if a > active_peak {
+            active_peak = a;
+        }
+        hp_out = hp_a * (hp_out + m - hp_prev);
+        hp_prev = m;
+        sq_raw += (buf.left[i] as f64).powi(2) + (buf.right[i] as f64).powi(2);
+        sq_mid += (hp_out as f64).powi(2);
+    }
+    let n = buf.len() as f64;
+    let raw_rms = (sq_raw / (2.0 * n)).sqrt() as f32;
+    let mid_rms = (sq_mid / n).sqrt() as f32;
+    // Perceptual blend: ears hear 420 Hz+ midrange & sharp spikes much louder than smooth sub/pads!
+    0.45 * raw_rms + 0.42 * mid_rms + 0.13 * (active_peak * 0.42)
+}
+
+/// Gentle transparent per-voice peak tamer preventing spiky transients from overpowering the mix.
+fn apply_soft_voice_tamer(buf: &mut StereoBuffer, threshold: f32) {
+    let sr = buf.sample_rate as f32;
+    let atk = (-1.0 / (0.004 * sr)).exp();
+    let rel = (-1.0 / (0.065 * sr)).exp();
+    let mut env = 0.0f32;
+    for i in 0..buf.len() {
+        let a = buf.left[i].abs().max(buf.right[i].abs());
+        env = if a > env {
+            atk * env + (1.0 - atk) * a
+        } else {
+            rel * env + (1.0 - rel) * a
+        };
+        if env > threshold {
+            let over = env / threshold;
+            // Smooth 2.8:1 soft-knee reduction
+            let gain = over.powf(-0.64);
+            buf.left[i] *= gain;
+            buf.right[i] *= gain;
+        }
+    }
+}
+
+/// Master bus studio polish: remove sub-sonic rumble & dynamically tame 120-260 Hz boom if hot.
+fn apply_master_studio_polish(buf: &mut StereoBuffer) {
+    apply_biquad_butterworth(buf, 30.0, true);
+    // Measure energy in mud zone (~100-260 Hz) vs core midrange (~350-2400 Hz) via lightweight filters.
+    let sr = buf.sample_rate as f32;
+    let lp260 = 1.0 - (-TAU * 260.0 / sr).exp();
+    let lp95 = 1.0 - (-TAU * 95.0 / sr).exp();
+    let lp2400 = 1.0 - (-TAU * 2400.0 / sr).exp();
+    let lp350 = 1.0 - (-TAU * 350.0 / sr).exp();
+
+    let mut s260 = 0.0f32;
+    let mut s95 = 0.0f32;
+    let mut s2400 = 0.0f32;
+    let mut s350 = 0.0f32;
+    let mut mud_e = 0.0f64;
+    let mut mid_e = 0.0f64;
+
+    for i in 0..buf.len() {
+        let m = 0.5 * (buf.left[i] + buf.right[i]);
+        s260 += lp260 * (m - s260);
+        s95 += lp95 * (m - s95);
+        s2400 += lp2400 * (m - s2400);
+        s350 += lp350 * (m - s350);
+        let mud = s260 - s95;
+        let mid = s2400 - s350;
+        mud_e += (mud as f64) * (mud as f64);
+        mid_e += (mid as f64) * (mid as f64);
+    }
+
+    let ratio = (mud_e / mid_e.max(1e-9)).sqrt() as f32;
+    if ratio > 0.85 {
+        // Gentle automatic studio de-mudding dip (-1.0 to -4.2 dB at 175 Hz)
+        let cut_db = -((ratio - 0.85) * 4.5).clamp(0.6, 4.2);
+        apply_peaking_eq(buf, 175.0, 1.05, cut_db);
+    }
+}
+
 /// Deterministically execute a multi-voice Genome graph against a SourceBank.
 pub fn render_genome(
     genome: &Genome,
@@ -44,7 +247,6 @@ pub fn render_genome(
 ) -> StereoBuffer {
     let primary = bank.get(0);
 
-    // For FullTrack mode we compute full-track HPSS stems once (only used on final renders).
     let full_stems_owned: Option<Vec<SourceStems>> = if mode == RenderMode::FullTrack {
         Some(
             bank.tracks
@@ -73,7 +275,13 @@ pub fn render_genome(
         return StereoBuffer::silence(sample_rate, target_frames);
     }
 
-    // Step 1: Render every parallel voice deterministically.
+    let eff_bpm = (primary.meta.bpm * genome.tempo_mult).clamp(50.0, 210.0);
+    let beat_samples = ((60.0 / eff_bpm) * sample_rate as f32).max(64.0);
+    let section_frames =
+        ((beat_samples * genome.arrangement.beats_per_chord.clamp(2.0, 8.0)).round() as usize)
+            .max(1024);
+
+    // Step 1: Render every parallel voice deterministically with role frequency carving & perceptual leveling.
     let mut voice_buffers: Vec<StereoBuffer> = Vec::with_capacity(genome.voices.len());
     for (v_idx, voice) in genome.voices.iter().enumerate() {
         let mut v_rng = DeterministicRng::from_seed(
@@ -93,6 +301,7 @@ pub fn render_genome(
             genome.tempo_mult,
             genome.pitch_transpose_semitones,
             genome.scale_mode,
+            &genome.arrangement,
             &mut v_rng,
             &mut ctx.planner,
         );
@@ -110,16 +319,27 @@ pub fn render_genome(
             );
         }
 
-        // Normalize individual voice gently if it became extreme so voices balance musically.
-        let v_rms = vbuf.rms();
-        if v_rms > 1e-5 {
-            let target_rms = 0.22;
-            let gain = (target_rms / v_rms).clamp(0.15, 6.0);
+        let role = voice.effective_role();
+        // Carve clean frequency pockets so bass, chords, melody, and atmosphere never clash into mud!
+        sculpt_voice_pocket(&mut vbuf, role);
+
+        // Perceptual loudness leveling matched to studio role targets (fixes loud foreground spikes!).
+        let p_level = perceptual_voice_level(&vbuf);
+        if p_level > 1e-5 {
+            let role_target = match role {
+                VoiceRole::Melody => 0.195,
+                VoiceRole::Harmony => 0.175,
+                VoiceRole::Bass => 0.165,
+                VoiceRole::Rhythm => 0.165,
+                VoiceRole::Atmosphere => 0.135,
+            };
+            let gain = (role_target / p_level).clamp(0.15, 4.5);
             for i in 0..vbuf.len() {
                 vbuf.left[i] *= gain;
                 vbuf.right[i] *= gain;
             }
         }
+        apply_soft_voice_tamer(&mut vbuf, 0.42);
 
         voice_buffers.push(vbuf);
     }
@@ -146,14 +366,21 @@ pub fn render_genome(
         })
         .collect();
 
-    // Step 3: Mix voices with sidechain ducking, macro phrase envelopes, equal-power pan & gain.
+    // Step 3: Mix voices with coordinated PhraseForm section evolution, sidechain ducking & gentle panning.
     let mut master = StereoBuffer::silence(sample_rate, target_frames);
     let voice_headroom = 1.0 / (genome.voices.len() as f32).sqrt();
+    let sec_smooth_a = (-1.0 / (0.085 * sr_f)).exp();
 
     for (v_idx, voice) in genome.voices.iter().enumerate() {
         let vb = &voice_buffers[v_idx];
-        let base_gain = db_to_lin(voice.gain_db.clamp(-18.0, 6.0)) * voice_headroom;
-        let pan_c = voice.pan.clamp(-0.85, 0.85);
+        let role = voice.effective_role();
+        // Clamp per-voice gain offset tightly so no single foreground voice runs away!
+        let base_gain = db_to_lin(voice.gain_db.clamp(-8.0, 2.5)) * voice_headroom;
+        let pan_c = if role == VoiceRole::Bass {
+            0.0
+        } else {
+            voice.pan.clamp(-0.75, 0.75)
+        };
         let angle = (pan_c + 1.0) * 0.25 * PI;
         let gl = angle.cos() * 1.4142 * base_gain;
         let gr = angle.sin() * 1.4142 * base_gain;
@@ -161,18 +388,31 @@ pub fn render_genome(
         let sc_src = voice
             .sidechain_from
             .filter(|&s| s < voice_envs.len() && s != v_idx);
-        let sc_depth = voice.sidechain_depth.clamp(0.0, 0.85);
+        let sc_depth = voice.sidechain_depth.clamp(0.0, 0.65);
 
         let inv_len = 1.0 / target_frames.max(1) as f32;
+        let mut sec_gain_cur = genome
+            .arrangement
+            .form
+            .section_role_gain(role, 0, genome.arrangement.evolution_depth);
+
         for i in 0..target_frames {
+            let section = (i / section_frames) % 4;
+            let sec_target = genome.arrangement.form.section_role_gain(
+                role,
+                section,
+                genome.arrangement.evolution_depth,
+            );
+            sec_gain_cur = sec_smooth_a * sec_gain_cur + (1.0 - sec_smooth_a) * sec_target;
+
             let macro_g = voice.macro_curve.eval(i as f32 * inv_len);
             let duck = if let Some(src_idx) = sc_src {
-                let e = (voice_envs[src_idx][i] * 3.8).min(1.0);
+                let e = (voice_envs[src_idx][i] * 3.2).min(1.0);
                 1.0 - sc_depth * e
             } else {
                 1.0
             };
-            let g = macro_g * duck;
+            let g = macro_g * sec_gain_cur * duck;
             master.left[i] += vb.left[i] * gl * g;
             master.right[i] += vb.right[i] * gr * g;
         }
@@ -191,8 +431,9 @@ pub fn render_genome(
         );
     }
 
-    // Step 5: Safe peak normalization, DC removal, gentle soft ceiling, and click-free edges.
-    master.normalize_and_soft_limit(0.93);
-    master.apply_edge_fades(18.0);
+    // Step 5: Master studio polish (sub-rumble cleanup + automatic anti-mud balance) + transparent ceiling.
+    apply_master_studio_polish(&mut master);
+    master.normalize_and_soft_limit(0.92);
+    master.apply_edge_fades(22.0);
     master
 }

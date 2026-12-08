@@ -1,10 +1,13 @@
-use afterglow_core::{Genome, MacroPlugin, SourceBank};
+use afterglow_core::{Genome, Invariant, MacroPlugin, SourceBank};
 use afterglow_dsp::{
     analyze_file, engine::render_genome, generate_procedural_fixture, write_wav_i24, AnalyzeConfig,
     DspContext, RenderMode,
 };
-use afterglow_eval::{BatchEvaluator, ComputeBackend, SourceReference};
-use afterglow_fuzz::{run_campaign, FuzzConfig, SessionState};
+use afterglow_eval::{BatchEvaluator, ComputeBackend, GravityArchive, SourceReference};
+use afterglow_fuzz::{
+    discover_candidate_invariants, mine_consensus_invariants, run_campaign, FuzzConfig,
+    SessionState,
+};
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use rayon::prelude::*;
@@ -33,7 +36,7 @@ impl From<BackendArg> for ComputeBackend {
 #[command(
     name = "afterglow",
     version,
-    about = "AudioAfterglow: deterministic parallel & GPU-accelerated audio fuzzing engine"
+    about = "AudioAfterglow: deterministic parallel & GPU-accelerated evolutionary audio fuzzing & recursive invariant discovery engine"
 )]
 struct Cli {
     /// Emit machine-readable JSON output for AI agents and API wrappers.
@@ -112,19 +115,97 @@ enum Commands {
         backend: BackendArg,
     },
 
-    /// Recursive invariant discovery: evolve deeper around/between rated elite parents.
+    /// Discover why favorite candidate(s) work via counterfactual ablation & consensus mining.
+    Discover {
+        #[arg(long, required = true, num_args = 1..)]
+        input: Vec<PathBuf>,
+        #[arg(long)]
+        session: PathBuf,
+        /// Comma-separated candidate IDs to analyze (defaults to rated >=7.0 favorites or top elite).
+        #[arg(long, value_delimiter = ',')]
+        candidates: Vec<String>,
+        #[arg(long, default_value_t = 14.0)]
+        snip_secs: f32,
+        #[arg(long)]
+        snip_start: Option<f32>,
+        /// Optional output directory to render full-rate A/B audition WAVs (with vs without top invariants).
+        #[arg(long)]
+        render_ab: Option<PathBuf>,
+        /// Number of top ablation A/B WAV comparisons to render when --render-ab is set.
+        #[arg(long, default_value_t = 4)]
+        top_ab: usize,
+        #[arg(long, value_enum, default_value_t = BackendArg::Auto)]
+        backend: BackendArg,
+    },
+
+    /// Pin discovered structural & perceptual corridor invariants into a new Discovery Tree branch.
+    Pin {
+        #[arg(long)]
+        session: PathBuf,
+        /// Name for the new child branch (e.g. "melodic_hook" or "melodic_hook/lush_fx").
+        #[arg(long)]
+        branch: String,
+        /// Parent branch ID in the Discovery Tree (defaults to "root").
+        #[arg(long, default_value = "root")]
+        from: String,
+        /// Comma-separated seed candidate IDs to anchor this branch.
+        #[arg(long, value_delimiter = ',', required = true)]
+        candidates: Vec<String>,
+        /// Comma-separated invariant specs: global, chords, form, voice:0, gen:1, fx:0.1,
+        /// corridor:melodic, corridor:clean_mix, corridor:theme_return, or corridor:metric:min:max.
+        #[arg(long, value_delimiter = ',', required = true)]
+        invariants: Vec<String>,
+        #[arg(long, default_value = "")]
+        notes: String,
+    },
+
+    /// Recurse deeper inside a pinned Discovery Tree branch (inherits full ancestor invariant stack!).
+    Recurse {
+        #[arg(long, required = true, num_args = 1..)]
+        input: Vec<PathBuf>,
+        #[arg(long)]
+        session: PathBuf,
+        /// Discovery branch ID to evolve deeper inside.
+        #[arg(long)]
+        branch: String,
+        #[arg(long, default_value_t = 777)]
+        seed: u64,
+        #[arg(long, default_value_t = 14)]
+        generations: u32,
+        #[arg(long, default_value_t = 128)]
+        batch_size: usize,
+        #[arg(long, default_value_t = 0.38)]
+        intensity: f32,
+        #[arg(long, default_value_t = 14.0)]
+        snip_secs: f32,
+        #[arg(long)]
+        snip_start: Option<f32>,
+        #[arg(long, default_value = "plugins")]
+        plugins: PathBuf,
+        #[arg(long, default_value_t = 8)]
+        curate: usize,
+        #[arg(long)]
+        render_out: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = BackendArg::Auto)]
+        backend: BackendArg,
+    },
+
+    /// Display the Recursive Invariant Discovery Tree (branches, depths, pinned invariants & elites).
+    Tree {
+        #[arg(long)]
+        session: PathBuf,
+    },
+
+    /// Quick direct breeding around elite parent(s) with explicit global/voice locks.
     Breed {
         #[arg(long, required = true, num_args = 1..)]
         input: Vec<PathBuf>,
         #[arg(long)]
         session: PathBuf,
-        /// Comma-separated parent candidate IDs from the session archive.
         #[arg(long, value_delimiter = ',', required = true)]
         parents: Vec<String>,
-        /// Lock global tempo/pitch/scale invariants from the parent genomes.
         #[arg(long)]
         lock_global: bool,
-        /// Comma-separated voice indices to lock (e.g. 0 or 0,1).
         #[arg(long, value_delimiter = ',')]
         lock_voices: Vec<usize>,
         #[arg(long, default_value_t = 777)]
@@ -183,6 +264,8 @@ enum Commands {
     Inspect {
         #[arg(long)]
         session: PathBuf,
+        #[arg(long, default_value = "root")]
+        branch: String,
         #[arg(long, default_value_t = 12)]
         top: usize,
     },
@@ -206,7 +289,11 @@ fn configure_threads(threads: usize) {
     }
 }
 
-fn load_source_bank(inputs: &[PathBuf], snip_secs: f32, snip_start: Option<f32>) -> Result<SourceBank> {
+fn load_source_bank(
+    inputs: &[PathBuf],
+    snip_secs: f32,
+    snip_start: Option<f32>,
+) -> Result<SourceBank> {
     let cfg = AnalyzeConfig {
         snip_secs,
         snip_start_secs: snip_start,
@@ -232,6 +319,9 @@ struct CuratedItem {
     taste_bonus: f32,
     vibe: String,
     cell: [usize; 4],
+    melodic_motion: f32,
+    phrase_return: f32,
+    mud_ratio: f32,
     dna_chroma_sim: f32,
     dna_divergence: f32,
     groove_periodicity: f32,
@@ -242,19 +332,18 @@ struct CuratedItem {
     genome_path: String,
 }
 
-fn curate_and_render(
-    session: &SessionState,
+fn curate_and_render_archive(
+    archive: &GravityArchive,
     session_dir: &Path,
     bank: &SourceBank,
     curate_count: usize,
     render_out: Option<&Path>,
 ) -> Result<Vec<CuratedItem>> {
-    let curated = session.archive.curate_diverse(curate_count);
+    let curated = archive.curate_diverse(curate_count);
     let mut rendered_paths: Vec<Option<String>> = vec![None; curated.len()];
 
     if let Some(out_dir) = render_out {
         std::fs::create_dir_all(out_dir)?;
-        // Render all curated full-rate snips in parallel!
         let bufs: Vec<_> = curated
             .par_iter()
             .map_init(DspContext::new, |ctx, entry| {
@@ -281,6 +370,9 @@ fn curate_and_render(
             taste_bonus: entry.eval.taste_bonus,
             vibe: entry.eval.coords.vibe_label(),
             cell: entry.cell,
+            melodic_motion: entry.eval.features.melodic_motion,
+            phrase_return: entry.eval.features.phrase_return,
+            mud_ratio: entry.eval.features.mud_ratio,
             dna_chroma_sim: entry.eval.features.dna_chroma_sim,
             dna_divergence: entry.eval.coords.dna_divergence,
             groove_periodicity: entry.eval.features.groove_periodicity,
@@ -418,6 +510,7 @@ fn main() -> Result<()> {
                 immigrant_rate: 0.12,
                 fast_tier: !full_rate_eval,
                 seed_genomes: Vec::new(),
+                active_invariants: Vec::new(),
             };
 
             let report = run_campaign(
@@ -429,10 +522,23 @@ fn main() -> Result<()> {
                 &session.taste,
             );
             session.campaigns.push(report.clone());
+
+            // Sync root branch stats in the Recursive Discovery Tree!
+            if let Some(root) = session.discovery_tree.branches.get_mut("root") {
+                root.generations_run += generations;
+                root.best_candidate_id = report.best_id.clone();
+                root.best_fitness = report.best_fitness;
+                root.top_candidate_ids = session
+                    .archive
+                    .curate_diverse(curate)
+                    .into_iter()
+                    .map(|e| e.genome.id.clone())
+                    .collect();
+            }
             session.save(&session_dir)?;
 
-            let curated = curate_and_render(
-                &session,
+            let curated = curate_and_render_archive(
+                &session.archive,
                 &session_dir,
                 &bank,
                 curate,
@@ -450,6 +556,333 @@ fn main() -> Result<()> {
                 );
             } else {
                 print_campaign_summary(&report, &plugins, &curated);
+            }
+        }
+
+        Commands::Discover {
+            input,
+            session: session_dir,
+            candidates,
+            snip_secs,
+            snip_start,
+            render_ab,
+            top_ab,
+            backend,
+        } => {
+            let t0 = Instant::now();
+            let bank = load_source_bank(&input, snip_secs, snip_start)?;
+            let evaluator = BatchEvaluator::new(backend.into());
+            let mut session = SessionState::load(&session_dir)?;
+
+            // Resolve target candidates: explicit IDs, or rated >=7.0 favorites, or #1 elite.
+            let target_ids: Vec<String> = if !candidates.is_empty() {
+                candidates
+            } else {
+                let rated: Vec<String> = session
+                    .taste
+                    .ratings
+                    .iter()
+                    .filter(|r| r.rating >= 7.0)
+                    .map(|r| r.candidate_id.clone())
+                    .collect();
+                if !rated.is_empty() {
+                    rated
+                } else {
+                    session
+                        .archive
+                        .curate_diverse(1)
+                        .into_iter()
+                        .map(|e| e.genome.id.clone())
+                        .collect()
+                }
+            };
+            if target_ids.is_empty() {
+                return Err(anyhow!("no candidates found to run invariant discovery on"));
+            }
+
+            // 1. Cross-favorite consensus mining (when >= 2 favorites)
+            let fav_entries: Vec<_> = target_ids
+                .iter()
+                .filter_map(|id| session.find_entry(id))
+                .collect();
+            let consensus = mine_consensus_invariants(&fav_entries);
+
+            // 2. Parallel counterfactual ablation on each target candidate ("Why does this work?")
+            let mut ablation_reports = Vec::new();
+            for (idx, cid) in target_ids.iter().enumerate() {
+                let genome = session.find_genome(&session_dir, cid)?;
+                let ab_dir_owned = render_ab.as_ref().map(|base| {
+                    if target_ids.len() == 1 {
+                        base.clone()
+                    } else {
+                        base.join(format!("{:02}_{cid}", idx + 1))
+                    }
+                });
+                let rep = discover_candidate_invariants(
+                    &genome,
+                    &bank,
+                    &evaluator,
+                    &session.taste,
+                    true,
+                    ab_dir_owned.as_deref(),
+                    top_ab,
+                );
+                ablation_reports.push(rep);
+            }
+
+            session
+                .discovery_tree
+                .ablation_history
+                .extend(ablation_reports.iter().cloned());
+            session.save(&session_dir)?;
+
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "elapsed_secs": t0.elapsed().as_secs_f32(),
+                        "consensus_proposals": consensus,
+                        "ablation_reports": ablation_reports,
+                    }))?
+                );
+            } else {
+                println!(
+                    "\n=== Recursive Invariant Discovery ({:.2}s) ===",
+                    t0.elapsed().as_secs_f32()
+                );
+                if !consensus.is_empty() {
+                    println!("\nCross-Favorite Consensus Invariants:");
+                    for p in &consensus {
+                        println!(
+                            "  [{:.0}% conf] --invariants {}  =>  {}",
+                            p.confidence * 100.0,
+                            p.spec,
+                            p.title
+                        );
+                    }
+                }
+                for rep in &ablation_reports {
+                    println!(
+                        "\nCandidate {} (fit={:.3} | {})",
+                        rep.candidate_id, rep.baseline_fitness, rep.baseline_vibe
+                    );
+                    println!("  Recipe: {}", rep.baseline_recipe);
+                    if let Some(bw) = &rep.baseline_wav {
+                        println!("  Baseline WAV: {bw}");
+                    }
+                    println!("  Counterfactual Ablation Sensitivity (most essential first):");
+                    for probe in rep.probes.iter().take(8) {
+                        let ab_note = probe
+                            .wav_without
+                            .as_deref()
+                            .map(|p| format!(" | A/B: {p}"))
+                            .unwrap_or_default();
+                        println!(
+                            "    [{:<10}] imp={:.2} (fit {:+.3}, mel {:+.3}, shift {:.2}) | {} — {}{}",
+                            probe.spec,
+                            probe.importance_score,
+                            probe.fitness_delta,
+                            probe.melodic_delta,
+                            probe.sonic_distance,
+                            probe.label,
+                            probe.verdict,
+                            ab_note
+                        );
+                    }
+                    println!("  Top Proposed Pinnable Invariants:");
+                    for prop in rep.proposals.iter().take(6) {
+                        println!(
+                            "    • {:<34} ({:.0}% conf) — {}",
+                            prop.spec,
+                            prop.confidence * 100.0,
+                            prop.title
+                        );
+                    }
+                }
+                println!(
+                    "\nNext step: pin chosen invariants into a branch:\n  afterglow pin --session {} --branch <name> --candidates {} --invariants <spec1,spec2,...>",
+                    session_dir.display(),
+                    target_ids[0]
+                );
+            }
+        }
+
+        Commands::Pin {
+            session: session_dir,
+            branch,
+            from,
+            candidates,
+            invariants,
+            notes,
+        } => {
+            let mut session = SessionState::load(&session_dir)?;
+            let ref_genome = session.find_genome(&session_dir, &candidates[0])?;
+
+            let mut parsed = Vec::new();
+            for spec in &invariants {
+                let inv = Invariant::parse_spec(spec, Some(&ref_genome))
+                    .map_err(|e| anyhow!(e))?;
+                parsed.push(inv);
+            }
+
+            let created = session
+                .discovery_tree
+                .create_branch(branch.clone(), &from, candidates.clone(), parsed, notes)
+                .map_err(|e| anyhow!(e))?
+                .clone();
+            let effective = session.discovery_tree.effective_invariants(&branch);
+            session.save(&session_dir)?;
+
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "branch": created,
+                        "effective_invariant_stack": effective,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Pinned branch '{}' (depth={}, parent='{}') anchored on [{}]",
+                    created.id,
+                    created.depth,
+                    from,
+                    candidates.join(", ")
+                );
+                println!("Effective inherited invariant stack ({} total):", effective.len());
+                for inv in &effective {
+                    println!("  • {}", inv.short_label());
+                }
+            }
+        }
+
+        Commands::Recurse {
+            input,
+            session: session_dir,
+            branch,
+            seed,
+            generations,
+            batch_size,
+            intensity,
+            snip_secs,
+            snip_start,
+            plugins: plugins_dir,
+            curate,
+            render_out,
+            backend,
+        } => {
+            let bank = load_source_bank(&input, snip_secs, snip_start)?;
+            let plugins = MacroPlugin::load_dir(&plugins_dir);
+            let evaluator = BatchEvaluator::new(backend.into());
+            let mut session = SessionState::load(&session_dir)?;
+
+            let branch_meta = session
+                .discovery_tree
+                .branches
+                .get(&branch)
+                .cloned()
+                .ok_or_else(|| anyhow!("discovery branch '{}' not found", branch))?;
+            let effective_invariants = session.discovery_tree.effective_invariants(&branch);
+
+            let mut seed_genomes = Vec::new();
+            for cid in &branch_meta.seed_candidate_ids {
+                let mut g = session.find_genome(&session_dir, cid)?;
+                g.apply_invariants(&effective_invariants);
+                g.assign_deterministic_id();
+                seed_genomes.push(g);
+            }
+
+            let archive_bins = session.archive.bins_per_axis;
+            let mut b_archive = session
+                .branch_archives
+                .remove(&branch)
+                .unwrap_or_else(|| GravityArchive::new(archive_bins));
+
+            let cfg = FuzzConfig {
+                master_seed: seed,
+                generations,
+                batch_size,
+                mutation_intensity: intensity,
+                crossover_rate: 0.35,
+                immigrant_rate: 0.0,
+                fast_tier: true,
+                seed_genomes,
+                active_invariants: effective_invariants.clone(),
+            };
+
+            let report = run_campaign(
+                &cfg,
+                &bank,
+                &plugins,
+                &evaluator,
+                &mut b_archive,
+                &session.taste,
+            );
+            let curated = curate_and_render_archive(
+                &b_archive,
+                &session_dir,
+                &bank,
+                curate,
+                render_out.as_deref(),
+            )?;
+
+            // Also merge branch elites into global archive for easy rating/lookup while keeping branch archive clean!
+            for entry in b_archive.cells.values() {
+                session
+                    .archive
+                    .insert(entry.genome.clone(), entry.eval.clone());
+            }
+
+            if let Some(bm) = session.discovery_tree.branches.get_mut(&branch) {
+                bm.generations_run += generations;
+                bm.best_candidate_id = report.best_id.clone();
+                bm.best_fitness = report.best_fitness;
+                bm.top_candidate_ids = curated.iter().map(|c| c.id.clone()).collect();
+            }
+            session.discovery_tree.active_branch_id = branch.clone();
+            session.branch_archives.insert(branch.clone(), b_archive);
+            session.campaigns.push(report.clone());
+            session.save(&session_dir)?;
+
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "mode": "recurse",
+                        "branch": branch,
+                        "depth": branch_meta.depth,
+                        "effective_invariants": effective_invariants,
+                        "report": report,
+                        "curated": curated,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Recursive Discovery on branch '{}' (depth={}, {} inherited invariants)",
+                    branch,
+                    branch_meta.depth,
+                    effective_invariants.len()
+                );
+                for inv in &effective_invariants {
+                    println!("  [LOCKED] {}", inv.short_label());
+                }
+                print_campaign_summary(&report, &plugins, &curated);
+            }
+        }
+
+        Commands::Tree {
+            session: session_dir,
+        } => {
+            let session = SessionState::load(&session_dir)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&session.discovery_tree)?);
+            } else {
+                println!("=== Recursive Invariant Discovery Tree ===");
+                print!("{}", session.discovery_tree.format_ascii_tree());
+                println!(
+                    "Ablation analyses recorded: {}",
+                    session.discovery_tree.ablation_history.len()
+                );
             }
         }
 
@@ -494,6 +927,7 @@ fn main() -> Result<()> {
                 immigrant_rate: 0.04,
                 fast_tier: true,
                 seed_genomes,
+                active_invariants: Vec::new(),
             };
 
             let report = run_campaign(
@@ -507,8 +941,8 @@ fn main() -> Result<()> {
             session.campaigns.push(report.clone());
             session.save(&session_dir)?;
 
-            let curated = curate_and_render(
-                &session,
+            let curated = curate_and_render_archive(
+                &session.archive,
                 &session_dir,
                 &bank,
                 curate,
@@ -613,10 +1047,12 @@ fn main() -> Result<()> {
 
         Commands::Inspect {
             session: session_dir,
+            branch,
             top,
         } => {
             let session = SessionState::load(&session_dir)?;
-            let mut entries: Vec<_> = session.archive.cells.values().collect();
+            let arch = session.archive_for_branch(&branch);
+            let mut entries: Vec<_> = arch.cells.values().collect();
             entries.sort_by(|a, b| b.eval.total_fitness.total_cmp(&a.eval.total_fitness));
             entries.truncate(top);
 
@@ -624,10 +1060,11 @@ fn main() -> Result<()> {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
-                        "cells_filled": session.archive.cells.len(),
-                        "max_cells": session.archive.max_cells(),
-                        "total_evaluated": session.archive.total_evaluated,
-                        "total_passed": session.archive.total_passed_sanitizer,
+                        "branch": branch,
+                        "cells_filled": arch.cells.len(),
+                        "max_cells": arch.max_cells(),
+                        "total_evaluated": arch.total_evaluated,
+                        "total_passed": arch.total_passed_sanitizer,
                         "ratings_count": session.taste.ratings.len(),
                         "operator_biases": session.taste.operator_biases,
                         "top_elites": entries.iter().map(|e| serde_json::json!({
@@ -642,20 +1079,23 @@ fn main() -> Result<()> {
                 );
             } else {
                 println!(
-                    "Session Archive: {}/{} gravity wells populated | {} evaluated ({:.1}% sanitizer pass) | {} ratings",
-                    session.archive.cells.len(),
-                    session.archive.max_cells(),
-                    session.archive.total_evaluated,
-                    100.0 * session.archive.total_passed_sanitizer as f32
-                        / session.archive.total_evaluated.max(1) as f32,
+                    "Session Archive [branch={}]: {}/{} gravity wells | {} evaluated ({:.1}% pass) | {} ratings",
+                    branch,
+                    arch.cells.len(),
+                    arch.max_cells(),
+                    arch.total_evaluated,
+                    100.0 * arch.total_passed_sanitizer as f32 / arch.total_evaluated.max(1) as f32,
                     session.taste.ratings.len()
                 );
                 for (i, e) in entries.iter().enumerate() {
                     println!(
-                        "  #{:02} {} | fit={:.3} | {} | {}",
+                        "  #{:02} {} | fit={:.3} mel={:.2} ret={:.2} mud={:.2} | {} | {}",
                         i + 1,
                         e.genome.id,
                         e.eval.total_fitness,
+                        e.eval.features.melodic_motion,
+                        e.eval.features.phrase_return,
+                        e.eval.features.mud_ratio,
                         e.eval.coords.vibe_label(),
                         e.genome.summary()
                     );
@@ -683,14 +1123,23 @@ fn main() -> Result<()> {
                 SourceBank::new(vec![track])?
             };
 
-            // Generate `count` candidate buffers once, then time CPU vs GPU evaluation directly.
             let plugins = MacroPlugin::load_dir(Path::new("plugins"));
             let taste = afterglow_core::TasteProfile::default();
             let fps = bank.fingerprints();
             let genomes: Vec<_> = (0..count)
                 .map(|i| {
-                    let mut rng = afterglow_core::DeterministicRng::from_seed(99, "bench", &[i as u64]);
-                    afterglow_fuzz::random_genome(99, 1, i as u64, bank.len(), &fps, &plugins, &taste, &mut rng)
+                    let mut rng =
+                        afterglow_core::DeterministicRng::from_seed(99, "bench", &[i as u64]);
+                    afterglow_fuzz::random_genome(
+                        99,
+                        1,
+                        i as u64,
+                        bank.len(),
+                        &fps,
+                        &plugins,
+                        &taste,
+                        &mut rng,
+                    )
                 })
                 .collect();
 
@@ -711,7 +1160,6 @@ fn main() -> Result<()> {
 
             let gpu_eval = BatchEvaluator::new(ComputeBackend::Gpu);
             let (gpu_secs, max_fit_diff) = if gpu_eval.has_gpu() {
-                // Warmup one dispatch
                 let _ = gpu_eval.evaluate_batch(&bufs[..8.min(bufs.len())], &ref_sig, &taste);
                 let t_gpu = Instant::now();
                 let gpu_res = gpu_eval.evaluate_batch(&bufs, &ref_sig, &taste);
@@ -799,12 +1247,18 @@ fn print_campaign_summary(
     println!("\nCurated Diverse Gravity Wells:");
     for item in curated {
         println!(
-            "  #{:02} {} [fit={:.3} | dna_sim={:.2} | div={:.2}] {}",
-            item.rank, item.id, item.fitness, item.dna_chroma_sim, item.dna_divergence, item.vibe
+            "  #{:02} {} | fit={:.3} mel={:.2} ret={:.2} mud={:.2} | {} | {}",
+            item.rank,
+            item.id,
+            item.fitness,
+            item.melodic_motion,
+            item.phrase_return,
+            item.mud_ratio,
+            item.vibe,
+            item.recipe
         );
-        println!("      recipe: {}", item.recipe);
-        if let Some(wav) = &item.wav_path {
-            println!("      audio:  {wav}");
+        if let Some(w) = &item.wav_path {
+            println!("      WAV: {w}");
         }
     }
 }

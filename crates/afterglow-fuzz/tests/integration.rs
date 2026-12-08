@@ -1,22 +1,26 @@
 use afterglow_core::{
-    DeterministicRng, MacroPlugin, RejectReason, SourceBank, StereoBuffer, TasteProfile,
+    DeterministicRng, DiscoveryTree, Invariant, MacroPlugin, RejectReason, SourceBank,
+    StereoBuffer, TasteProfile,
 };
 use afterglow_dsp::{
     analyze_buffer, engine::render_genome, generate_procedural_fixture, AnalyzeConfig, DspContext,
     RenderMode,
 };
 use afterglow_eval::{BatchEvaluator, ComputeBackend, GravityArchive, SourceReference};
-use afterglow_fuzz::{mutate_genome, random_genome, run_campaign, FuzzConfig};
+use afterglow_fuzz::{
+    discover_candidate_invariants, mutate_genome, random_genome, run_campaign, FuzzConfig,
+    SessionState,
+};
 use std::path::Path;
 
 fn make_test_bank(num_tracks: usize) -> SourceBank {
     let cfg = AnalyzeConfig {
-        snip_secs: 4.0,
+        snip_secs: 6.0,
         snip_start_secs: Some(0.0),
     };
     let tracks = (0..num_tracks)
         .map(|i| {
-            let buf = generate_procedural_fixture(22050, 4.0, 100 + i as u64);
+            let buf = generate_procedural_fixture(22050, 6.0, 100 + i as u64);
             analyze_buffer(i, buf, &cfg)
         })
         .collect();
@@ -28,8 +32,8 @@ fn plugins_directory_parses_cleanly() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
     let plugins = MacroPlugin::load_dir(&root);
     assert!(
-        plugins.len() >= 4,
-        "expected at least 4 valid starter TOML plugins, got {}",
+        plugins.len() >= 7,
+        "expected at least 7 valid TOML plugins (including melodic suite), got {}",
         plugins.len()
     );
     for p in &plugins {
@@ -40,7 +44,8 @@ fn plugins_directory_parses_cleanly() {
 #[test]
 fn parallel_fuzzing_is_bit_deterministic() {
     let bank = make_test_bank(1);
-    let plugins = MacroPlugin::load_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins"));
+    let plugins =
+        MacroPlugin::load_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins"));
     let evaluator = BatchEvaluator::new(ComputeBackend::Cpu);
     let taste = TasteProfile::default();
 
@@ -53,6 +58,7 @@ fn parallel_fuzzing_is_bit_deterministic() {
         immigrant_rate: 0.1,
         fast_tier: true,
         seed_genomes: Vec::new(),
+        active_invariants: Vec::new(),
     };
 
     let mut arch1 = GravityArchive::new(3);
@@ -69,14 +75,15 @@ fn parallel_fuzzing_is_bit_deterministic() {
     let keys2: Vec<_> = arch2.cells.keys().cloned().collect();
     assert_eq!(keys1, keys2);
 
-    // Verify full SessionState JSON serialization round-trip!
-    let mut sess = afterglow_fuzz::SessionState::new(bank.fingerprints(), 3);
+    // Verify full SessionState JSON serialization round-trip (including DiscoveryTree)!
+    let mut sess = SessionState::new(bank.fingerprints(), 3);
     sess.archive = arch1.clone();
     sess.campaigns.push(rep1);
     let encoded = serde_json::to_string(&sess).expect("session must serialize to JSON");
-    let decoded: afterglow_fuzz::SessionState =
+    let decoded: SessionState =
         serde_json::from_str(&encoded).expect("session must deserialize from JSON");
     assert_eq!(decoded.archive.cells.len(), arch1.cells.len());
+    assert!(decoded.discovery_tree.branches.contains_key("root"));
 
     // Verify rendered PCM samples of the #1 elite are 100% bit-identical!
     let top1 = &arch1.curate_diverse(1)[0].genome;
@@ -92,24 +99,128 @@ fn parallel_fuzzing_is_bit_deterministic() {
 }
 
 #[test]
-fn invariant_locking_preserves_locked_voices_and_globals() {
+fn invariant_locking_preserves_locked_voices_generators_and_arrangements() {
     let bank = make_test_bank(1);
     let taste = TasteProfile::default();
     let mut rng = DeterministicRng::from_seed(55, "lock_test", &[]);
     let mut parent = random_genome(55, 1, 0, 1, &bank.fingerprints(), &[], &taste, &mut rng);
-    parent.lock_invariants(true, &[0]);
+
+    let invs = vec![
+        Invariant::parse_spec("global", Some(&parent)).unwrap(),
+        Invariant::parse_spec("chords", Some(&parent)).unwrap(),
+        Invariant::parse_spec("form", Some(&parent)).unwrap(),
+        Invariant::parse_spec("voice:0", Some(&parent)).unwrap(),
+        Invariant::parse_spec("gen:1", Some(&parent)).unwrap(),
+    ];
+    parent.apply_invariants(&invs);
 
     let orig_tempo = parent.tempo_mult;
     let orig_scale = parent.scale_mode;
+    let orig_chords = parent.arrangement.chord_progression.clone();
+    let orig_form = parent.arrangement.form;
     let orig_voice0_json = serde_json::to_string(&parent.voices[0]).unwrap();
+    let orig_gen1_json = serde_json::to_string(&parent.voices[1].generator).unwrap();
 
-    for i in 0..20 {
+    for i in 0..24 {
         let child = mutate_genome(&parent, 2, i, 1, &[], 0.9, &taste, &mut rng);
         assert_eq!(child.tempo_mult, orig_tempo);
         assert_eq!(child.scale_mode, orig_scale);
+        assert_eq!(child.arrangement.chord_progression, orig_chords);
+        assert_eq!(child.arrangement.form, orig_form);
         assert_eq!(
             serde_json::to_string(&child.voices[0]).unwrap(),
             orig_voice0_json
+        );
+        assert_eq!(
+            serde_json::to_string(&child.voices[1].generator).unwrap(),
+            orig_gen1_json
+        );
+    }
+}
+
+#[test]
+fn recursive_invariant_discovery_end_to_end() {
+    let bank = make_test_bank(1);
+    let plugins =
+        MacroPlugin::load_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins"));
+    let evaluator = BatchEvaluator::new(ComputeBackend::Cpu);
+    let taste = TasteProfile::default();
+
+    // 1. Initial broad fuzzing at depth 0
+    let mut root_arch = GravityArchive::new(3);
+    let root_cfg = FuzzConfig {
+        master_seed: 909,
+        generations: 2,
+        batch_size: 16,
+        fast_tier: true,
+        ..Default::default()
+    };
+    run_campaign(&root_cfg, &bank, &plugins, &evaluator, &mut root_arch, &taste);
+    let fav = root_arch.curate_diverse(1)[0].genome.clone();
+
+    // 2. Automated counterfactual ablation ("Why does this track work?")
+    let report =
+        discover_candidate_invariants(&fav, &bank, &evaluator, &taste, true, None, 0);
+    assert!(report.probes.len() >= 4, "expected counterfactual probes");
+    assert!(
+        !report.proposals.is_empty(),
+        "expected proposed structural/corridor invariants"
+    );
+
+    // 3. Pin Depth-1 branch and Depth-2 grandchild branch verifying ancestor inheritance!
+    let mut tree = DiscoveryTree::new_root();
+    let inv_d1 = vec![
+        Invariant::parse_spec("chords", Some(&fav)).unwrap(),
+        Invariant::parse_spec("corridor:clean_mix", Some(&fav)).unwrap(),
+    ];
+    tree.create_branch(
+        "melodic_basin".to_string(),
+        "root",
+        vec![fav.id.clone()],
+        inv_d1,
+        "Depth-1 clean melodic branch".to_string(),
+    )
+    .unwrap();
+
+    let inv_d2 = vec![Invariant::parse_spec("voice:0", Some(&fav)).unwrap()];
+    tree.create_branch(
+        "melodic_basin/locked_lead".to_string(),
+        "melodic_basin",
+        vec![fav.id.clone()],
+        inv_d2,
+        "Depth-2 locked lead".to_string(),
+    )
+    .unwrap();
+
+    let inherited = tree.effective_invariants("melodic_basin/locked_lead");
+    assert_eq!(inherited.len(), 3, "should inherit Depth-1 + Depth-2 invariants");
+    let ascii = tree.format_ascii_tree();
+    assert!(ascii.contains("melodic_basin"));
+    assert!(ascii.contains("melodic_basin/locked_lead"));
+
+    // 4. Recurse strictly inside the Depth-2 inherited invariant stack!
+    let mut child_arch = GravityArchive::new(3);
+    let rec_cfg = FuzzConfig {
+        master_seed: 1010,
+        generations: 2,
+        batch_size: 12,
+        mutation_intensity: 0.45,
+        crossover_rate: 0.35,
+        immigrant_rate: 0.0,
+        fast_tier: true,
+        seed_genomes: vec![fav.clone()],
+        active_invariants: inherited,
+    };
+    let rec_rep = run_campaign(&rec_cfg, &bank, &plugins, &evaluator, &mut child_arch, &taste);
+    assert!(rec_rep.total_passed > 0);
+    for entry in child_arch.cells.values() {
+        assert_eq!(
+            entry.genome.arrangement.chord_progression,
+            fav.arrangement.chord_progression
+        );
+        assert_eq!(
+            entry.genome.voices[0].generator_kind_name(),
+            fav.voices[0].generator_kind_name()
         );
     }
 }

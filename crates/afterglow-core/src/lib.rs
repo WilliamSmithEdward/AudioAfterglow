@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod discovery;
 pub mod error;
 pub mod genome;
 pub mod metrics;
@@ -8,8 +9,15 @@ pub mod rng;
 pub mod source;
 
 pub use audio::StereoBuffer;
+pub use discovery::{
+    AblationProbeItem, AblationReport, CorridorMetric, DiscoveryBranch, DiscoveryTree, Invariant,
+    InvariantProposal, InvariantSource,
+};
 pub use error::{CoreError, CoreResult};
-pub use genome::{EffectNode, FilterMode, GeneratorNode, Genome, MacroCurve, ScaleMode, StemKind, VoiceSpec};
+pub use genome::{
+    Arrangement, EffectNode, FilterMode, GeneratorNode, Genome, MacroCurve, PhraseForm, ScaleMode,
+    StemKind, VoiceRole, VoiceSpec,
+};
 pub use metrics::{EvaluationResult, FeatureVector, GravityCoords, RejectReason, SanitizerReport};
 pub use plugin::MacroPlugin;
 pub use rating::{RatingRecord, TasteProfile};

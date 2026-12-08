@@ -1,22 +1,55 @@
 use afterglow_core::{
-    DeterministicRng, EffectNode, FilterMode, GeneratorNode, Genome, MacroCurve, MacroPlugin,
-    ScaleMode, StemKind, TasteProfile, VoiceSpec,
+    Arrangement, DeterministicRng, EffectNode, FilterMode, GeneratorNode, Genome, MacroCurve,
+    MacroPlugin, PhraseForm, ScaleMode, StemKind, TasteProfile, VoiceRole, VoiceSpec,
 };
 
-const TEMPO_MULTS: &[f32] = &[0.5, 0.75, 0.875, 1.0, 1.0, 1.125, 1.25, 1.5];
-const TRANSPOSE_STEPS: &[f32] = &[-7.0, -5.0, -3.0, -2.0, 0.0, 0.0, 0.0, 2.0, 3.0, 5.0, 7.0];
+const TEMPO_MULTS: &[f32] = &[0.75, 0.875, 1.0, 1.0, 1.0, 1.125, 1.25];
+const TRANSPOSE_STEPS: &[f32] = &[-5.0, -3.0, -2.0, 0.0, 0.0, 0.0, 2.0, 3.0, 5.0];
 const SCALE_MODES: &[ScaleMode] = &[
     ScaleMode::SourceDetected,
     ScaleMode::SourceDetected,
-    ScaleMode::MinorPentatonic,
     ScaleMode::Dorian,
     ScaleMode::NaturalMinor,
+    ScaleMode::MinorPentatonic,
     ScaleMode::Major,
     ScaleMode::Lydian,
-    ScaleMode::FifthsAndOctaves,
 ];
 
+const CHORD_PROGRESSIONS: &[&[i8]] = &[
+    &[0, 5, 2, 6], // i - VI - III - VII (classic cinematic / emotive return)
+    &[0, 3, 5, 4], // i - iv - VI - v
+    &[0, 2, 6, 3], // i - III - VII - iv
+    &[0, 5, 3, 6], // i - VI - iv - VII
+    &[0, 4, 5, 3], // I - V - vi - IV (uplifting melodic)
+    &[0, 6, 5, 6], // i - VII - VI - VII (hypnotic evolving loop)
+    &[0, 3, 0, 4], // i - iv - i - v (intimate home return)
+    &[0, 5, 4, 3], // i - VI - v - iv
+];
+
+const PHRASE_FORMS: &[PhraseForm] = &[
+    PhraseForm::ThemeReturn,
+    PhraseForm::ThemeReturn,
+    PhraseForm::CallResponse,
+    PhraseForm::BuildReturn,
+    PhraseForm::ThemeVar,
+];
+
+pub fn random_arrangement(rng: &mut DeterministicRng) -> Arrangement {
+    let prog = *rng.choose(CHORD_PROGRESSIONS).unwrap_or(&CHORD_PROGRESSIONS[0]);
+    let beats_per_chord = *rng.choose(&[4.0f32, 4.0, 4.0, 8.0]).unwrap_or(&4.0);
+    let form = *rng.choose(PHRASE_FORMS).unwrap_or(&PhraseForm::ThemeReturn);
+    Arrangement {
+        chord_progression: prog.to_vec(),
+        beats_per_chord,
+        form,
+        evolution_depth: rng.range_f32(0.45, 0.85),
+        chords_locked: false,
+        form_locked: false,
+    }
+}
+
 /// Generate an exploratory multi-voice musical Genome, optionally seeding from TOML MacroPlugins.
+#[allow(clippy::too_many_arguments)]
 pub fn random_genome(
     master_seed: u64,
     generation: u32,
@@ -29,8 +62,8 @@ pub fn random_genome(
 ) -> Genome {
     let n_src = num_sources.max(1);
 
-    // 32% chance to spawn from a declarative MacroPlugin template (when available) + jitter!
-    if !plugins.is_empty() && rng.chance(0.32) {
+    // 40% chance to spawn from a declarative MacroPlugin template + tasteful variation.
+    if !plugins.is_empty() && rng.chance(0.40) {
         let total_w: f32 = plugins.iter().map(|p| p.spawn_weight.max(0.05)).sum();
         let mut pick = rng.f32() * total_w;
         let mut chosen = &plugins[0];
@@ -49,12 +82,19 @@ pub fn random_genome(
         let scale_mode = chosen
             .preferred_scale
             .unwrap_or_else(|| *rng.choose(SCALE_MODES).unwrap_or(&ScaleMode::SourceDetected));
+        let arrangement = chosen
+            .arrangement
+            .clone()
+            .unwrap_or_else(|| random_arrangement(rng));
         let mut voices = chosen.voices.clone();
         for v in &mut voices {
             v.source_id %= n_src;
+            if v.role.is_none() {
+                v.role = Some(VoiceRole::infer_from_generator(&v.generator));
+            }
         }
         let mut g = Genome {
-            schema_version: 1,
+            schema_version: 2,
             id: String::new(),
             master_seed: rng.next_u64(),
             generation,
@@ -65,13 +105,15 @@ pub fn random_genome(
             tempo_mult,
             pitch_transpose_semitones: *rng.choose(TRANSPOSE_STEPS).unwrap_or(&0.0),
             scale_mode,
+            arrangement,
             voices,
             master_chain: chosen.master_chain.clone(),
             plugins_used: vec![chosen.name.clone()],
         };
-        // Immediately personalize parameters slightly so repeated spawns explore distinct basins.
-        g = mutate_genome(&g, generation, cand_idx, n_src, plugins, 0.35, taste, rng);
-        g.master_seed = DeterministicRng::from_seed(master_seed, "genome_seed", &[generation as u64, cand_idx]).next_u64();
+        g = mutate_genome(&g, generation, cand_idx, n_src, plugins, 0.30, taste, rng);
+        g.master_seed =
+            DeterministicRng::from_seed(master_seed, "genome_seed", &[generation as u64, cand_idx])
+                .next_u64();
         g.assign_deterministic_id();
         return g;
     }
@@ -79,59 +121,65 @@ pub fn random_genome(
     let tempo_mult = *rng.choose(TEMPO_MULTS).unwrap_or(&1.0);
     let pitch_transpose_semitones = *rng.choose(TRANSPOSE_STEPS).unwrap_or(&0.0);
     let scale_mode = *rng.choose(SCALE_MODES).unwrap_or(&ScaleMode::SourceDetected);
+    let arrangement = random_arrangement(rng);
 
-    // Choose 2 to 4 complementary musical voices (e.g. rhythm + harmonic texture + resonator/sub).
-    let num_voices = rng.range_usize(2, 5);
+    // Build a balanced 3-to-4 voice studio ensemble (Melody + Harmony + Bass/Rhythm + optional Atmosphere).
+    let num_voices = rng.range_usize(3, 5);
     let mut voices = Vec::with_capacity(num_voices);
     for v_idx in 0..num_voices {
         let mut v = random_voice(v_idx, n_src, taste, rng);
-        // Optional cross-voice sidechain pumping from voice 0 to later pad/texture voices!
-        if v_idx > 0 && rng.chance(0.30) {
-            v.sidechain_from = Some(0);
-            v.sidechain_depth = rng.range_f32(0.22, 0.65);
+        if v_idx == 1 && rng.chance(0.22) {
+            // Subtle breathing sidechain from rhythm/bass when present
+            v.sidechain_from = Some(2.min(num_voices - 1));
+            v.sidechain_depth = rng.range_f32(0.14, 0.36);
         }
         voices.push(v);
     }
 
-    // 1 to 2 tasteful master glue effects.
+    // Tasteful clean master glue chain (warmth + stereo width + optional airy reverb).
     let mut master_chain = Vec::new();
-    if rng.chance(0.75) {
+    if rng.chance(0.65) {
         master_chain.push(EffectNode::TapeWarmth {
-            drive: rng.range_f32(1.05, 1.85),
-            wow_hz: rng.range_f32(0.18, 0.75),
-            wow_depth_ms: rng.range_f32(0.15, 1.2),
-            flutter_hz: rng.range_f32(4.0, 9.5),
-            flutter_depth_ms: rng.range_f32(0.05, 0.35),
-            hf_rolloff_hz: rng.range_f32(6500.0, 14500.0),
-            asymmetry: rng.range_f32(-0.08, 0.10),
+            drive: rng.range_f32(1.05, 1.48),
+            wow_hz: rng.range_f32(0.18, 0.60),
+            wow_depth_ms: rng.range_f32(0.12, 0.85),
+            flutter_hz: rng.range_f32(4.0, 8.5),
+            flutter_depth_ms: rng.range_f32(0.04, 0.22),
+            hf_rolloff_hz: rng.range_f32(8500.0, 15500.0),
+            asymmetry: rng.range_f32(-0.05, 0.06),
             locked: false,
         });
     }
-    if rng.chance(0.60) {
+    if rng.chance(0.65) {
         master_chain.push(EffectNode::StereoSculpt {
-            width: rng.range_f32(0.85, 1.45),
+            width: rng.range_f32(0.95, 1.38),
             pan: 0.0,
-            haas_ms: rng.range_f32(-3.0, 3.0),
-            mono_bass_hz: rng.range_f32(100.0, 180.0),
+            haas_ms: rng.range_f32(-2.2, 2.2),
+            mono_bass_hz: rng.range_f32(115.0, 170.0),
             locked: false,
         });
     }
     if rng.chance(0.45) {
         master_chain.push(EffectNode::FdnReverb {
-            room_size: rng.range_f32(0.65, 1.55),
-            decay: rng.range_f32(0.32, 0.68),
-            damping_hz: rng.range_f32(2800.0, 7500.0),
-            shimmer_mix: rng.range_f32(0.0, 0.18),
-            modulation: rng.range_f32(0.15, 0.65),
-            mix: rng.range_f32(0.12, 0.38),
+            room_size: rng.range_f32(0.75, 1.55),
+            decay: rng.range_f32(0.36, 0.66),
+            damping_hz: rng.range_f32(3400.0, 8200.0),
+            shimmer_mix: rng.range_f32(0.0, 0.16),
+            modulation: rng.range_f32(0.18, 0.55),
+            mix: rng.range_f32(0.12, 0.30),
             locked: false,
         });
     }
 
     let mut g = Genome {
-        schema_version: 1,
+        schema_version: 2,
         id: String::new(),
-        master_seed: DeterministicRng::from_seed(master_seed, "genome_seed", &[generation as u64, cand_idx]).next_u64(),
+        master_seed: DeterministicRng::from_seed(
+            master_seed,
+            "genome_seed",
+            &[generation as u64, cand_idx],
+        )
+        .next_u64(),
         generation,
         mutation_count: 0,
         parent_ids: Vec::new(),
@@ -140,6 +188,7 @@ pub fn random_genome(
         tempo_mult,
         pitch_transpose_semitones,
         scale_mode,
+        arrangement,
         voices,
         master_chain,
         plugins_used: Vec::new(),
@@ -156,42 +205,59 @@ fn random_voice(
 ) -> VoiceSpec {
     let source_id = rng.range_usize(0, num_sources.max(1));
     let generator = random_generator(v_idx, num_sources, taste, rng);
+    let role = VoiceRole::infer_from_generator(&generator);
     let stem = match generator {
-        GeneratorNode::BeatSlicer { .. } | GeneratorNode::ModalResonator { .. } => {
-            *rng.choose(&[StemKind::Percussive, StemKind::Full, StemKind::Harmonic])
-                .unwrap_or(&StemKind::Percussive)
-        }
-        GeneratorNode::SpectralStretch { .. } | GeneratorNode::GranularCloud { .. } => {
-            *rng.choose(&[StemKind::Harmonic, StemKind::Harmonic, StemKind::Full])
-                .unwrap_or(&StemKind::Harmonic)
-        }
-        GeneratorNode::SubHarmonicPulse { .. } => StemKind::Full,
+        GeneratorNode::BeatSlicer { .. } => *rng
+            .choose(&[StemKind::Percussive, StemKind::Full])
+            .unwrap_or(&StemKind::Percussive),
+        GeneratorNode::ModalResonator { .. }
+        | GeneratorNode::MelodicMotif { .. }
+        | GeneratorNode::ChordWeaver { .. }
+        | GeneratorNode::SpectralStretch { .. }
+        | GeneratorNode::GranularCloud { .. } => *rng
+            .choose(&[StemKind::Harmonic, StemKind::Harmonic, StemKind::Full])
+            .unwrap_or(&StemKind::Harmonic),
+        GeneratorNode::BassGroove { .. } | GeneratorNode::SubHarmonicPulse { .. } => StemKind::Full,
         _ => *rng
-            .choose(&[StemKind::Full, StemKind::Harmonic, StemKind::Percussive])
-            .unwrap_or(&StemKind::Full),
+            .choose(&[StemKind::Harmonic, StemKind::Full])
+            .unwrap_or(&StemKind::Harmonic),
     };
 
-    let fx_count = rng.range_usize(1, 4);
+    // Keep bass clean (0-1 gentle effect); melodic/harmony/atmosphere get 1-2 lush effects.
+    let fx_count = if role == VoiceRole::Bass {
+        rng.range_usize(0, 2)
+    } else {
+        rng.range_usize(1, 3)
+    };
     let mut chain = Vec::with_capacity(fx_count);
     for _ in 0..fx_count {
-        chain.push(random_effect(taste, rng));
+        chain.push(random_effect(role, taste, rng));
     }
 
     let macro_curve = random_macro_curve(rng);
-    let pan = if matches!(generator, GeneratorNode::SubHarmonicPulse { .. }) {
-        0.0
-    } else {
-        rng.range_f32(-0.55, 0.55)
+    let pan = match role {
+        VoiceRole::Bass => 0.0,
+        VoiceRole::Melody => rng.range_f32(-0.18, 0.18),
+        _ => rng.range_f32(-0.48, 0.48),
+    };
+    let gain_db = match role {
+        VoiceRole::Melody => rng.range_f32(-2.0, 1.5),
+        VoiceRole::Harmony => rng.range_f32(-3.5, 0.5),
+        VoiceRole::Bass => rng.range_f32(-3.5, 0.0),
+        VoiceRole::Rhythm => rng.range_f32(-4.0, 0.0),
+        VoiceRole::Atmosphere => rng.range_f32(-5.5, -1.0),
     };
 
     VoiceSpec {
         name: format!("voice_{v_idx}"),
         locked: false,
+        generator_locked: false,
+        role: Some(role),
         source_id,
         stem,
         generator,
         chain,
-        gain_db: rng.range_f32(-7.0, 1.5),
+        gain_db,
         pan,
         sidechain_from: None,
         sidechain_depth: 0.0,
@@ -217,7 +283,6 @@ fn random_generator(
     taste: &TasteProfile,
     rng: &mut DeterministicRng,
 ) -> GeneratorNode {
-    // Encourage diverse roles across voice slots while biasing by learned taste!
     let base_names = [
         "direct_varispeed",
         "beat_slicer",
@@ -226,14 +291,39 @@ fn random_generator(
         "modal_resonator",
         "spectral_vocoder",
         "sub_harmonic_pulse",
+        "melodic_motif",
+        "chord_weaver",
+        "bass_groove",
     ];
-    let mut weights = [0.7f32, 1.4, 1.35, 1.25, 1.25, 1.05, 0.9];
-    if v_idx == 0 {
-        weights[1] *= 1.4; // Anchor groove/rhythm often in slot 0
-        weights[2] *= 1.1;
-    } else if v_idx == 1 {
-        weights[3] *= 1.3; // Lush harmonic cloud/stretch in slot 1
-        weights[4] *= 1.3;
+    // Strongly favor melodic, harmonic, and clean bass voices over industrial glitch/noise!
+    let mut weights = [0.45f32, 0.85, 0.90, 0.80, 0.90, 0.60, 0.45, 1.95, 1.75, 1.55];
+    match v_idx {
+        0 => {
+            // Slot 0: Primary Melodic Hook / Lead
+            weights[7] *= 2.4; // MelodicMotif
+            weights[4] *= 1.3; // ModalResonator
+            weights[1] *= 0.6;
+        }
+        1 => {
+            // Slot 1: Warm Harmonic Bed / Chords / Atmosphere
+            weights[8] *= 2.4; // ChordWeaver
+            weights[3] *= 1.3; // SpectralStretch
+            weights[2] *= 1.3; // GranularCloud
+        }
+        2 => {
+            // Slot 2: Clean Melodic Bass / Organic Groove Anchor
+            weights[9] *= 2.2; // BassGroove
+            weights[1] *= 1.5; // BeatSlicer
+            weights[6] *= 0.9; // SubHarmonicPulse
+        }
+        _ => {
+            // Slot 3+: Counter-melody, organic percussion, or ethereal DNA halo
+            weights[1] *= 1.4;
+            weights[2] *= 1.4;
+            weights[3] *= 1.3;
+            weights[5] *= 1.1;
+            weights[7] *= 1.2;
+        }
     }
     for (i, name) in base_names.iter().enumerate() {
         if let Some(&bias) = taste.operator_biases.get(*name) {
@@ -243,79 +333,104 @@ fn random_generator(
 
     match weighted_pick_idx(&weights, rng) {
         0 => {
-            let rates = [0.5f32, 0.6667, 0.75, 0.8909, 1.0, 1.1225, 1.3348, 1.5];
+            let rates = [0.5f32, 0.75, 0.8909, 1.0, 1.1225, 1.3348, 1.5];
             GeneratorNode::DirectVarispeed {
-                rate: *rng.choose(&rates).unwrap_or(&0.75),
+                rate: *rng.choose(&rates).unwrap_or(&1.0),
                 offset_beats: rng.range_usize(0, 16) as f32 * 0.5,
-                reverse: rng.chance(0.32),
+                reverse: rng.chance(0.22),
             }
         }
         1 => {
-            let steps = *rng.choose(&[8usize, 12, 16, 16, 24]).unwrap_or(&16);
-            let subdiv = *rng.choose(&[0.25f32, 0.5, 0.5, 0.75, 1.0]).unwrap_or(&0.5);
-            let pulses = rng.range_usize((steps * 3 / 8).max(3), steps + 1);
+            let steps = *rng.choose(&[8usize, 16, 16]).unwrap_or(&16);
+            let subdiv = *rng.choose(&[0.25f32, 0.5, 0.5, 1.0]).unwrap_or(&0.5);
+            let pulses = rng.range_usize((steps * 3 / 8).max(3), (steps * 3 / 4).max(4) + 1);
             GeneratorNode::BeatSlicer {
                 steps,
                 subdivision_beats: subdiv,
                 euclidean_pulses: pulses,
                 pattern_seed: rng.next_u64(),
-                reverse_chance: rng.range_f32(0.0, 0.45),
-                pitch_jitter_semitones: *rng.choose(&[0.0f32, 5.0, 7.0, 12.0]).unwrap_or(&7.0),
-                slice_fade_ms: rng.range_f32(4.0, 18.0),
-                stutter_chance: rng.range_f32(0.0, 0.30),
+                reverse_chance: rng.range_f32(0.0, 0.22),
+                pitch_jitter_semitones: *rng.choose(&[0.0f32, 0.0, 5.0, 7.0]).unwrap_or(&0.0),
+                slice_fade_ms: rng.range_f32(8.0, 22.0),
+                stutter_chance: rng.range_f32(0.0, 0.14),
             }
         }
         2 => GeneratorNode::GranularCloud {
-            grain_ms: rng.range_f32(55.0, 240.0),
-            density_hz: rng.range_f32(7.0, 28.0),
-            scatter: rng.range_f32(0.15, 0.85),
-            pitch_semitones: *rng.choose(&[-12.0f32, -5.0, 0.0, 0.0, 7.0, 12.0]).unwrap_or(&0.0),
-            harmonic_snap: rng.chance(0.75),
-            reverse_chance: rng.range_f32(0.05, 0.50),
-            stereo_spread: rng.range_f32(0.3, 0.9),
-            drift_speed: rng.range_f32(0.15, 1.0),
+            grain_ms: rng.range_f32(75.0, 260.0),
+            density_hz: rng.range_f32(7.0, 24.0),
+            scatter: rng.range_f32(0.10, 0.65),
+            pitch_semitones: *rng.choose(&[-5.0f32, 0.0, 0.0, 7.0, 12.0]).unwrap_or(&0.0),
+            harmonic_snap: rng.chance(0.88),
+            reverse_chance: rng.range_f32(0.0, 0.35),
+            stereo_spread: rng.range_f32(0.35, 0.85),
+            drift_speed: rng.range_f32(0.15, 0.85),
         },
         3 => GeneratorNode::SpectralStretch {
-            stretch: rng.range_f32(1.8, 7.5),
-            phase_randomness: rng.range_f32(0.45, 0.95),
-            shimmer_octave_mix: rng.range_f32(0.0, 0.40),
-            bin_smear: rng.range_usize(0, 4),
+            stretch: rng.range_f32(2.0, 7.0),
+            phase_randomness: rng.range_f32(0.45, 0.90),
+            shimmer_octave_mix: rng.range_f32(0.05, 0.38),
+            bin_smear: rng.range_usize(1, 3),
             offset_ratio: rng.range_f32(0.0, 0.75),
         },
         4 => GeneratorNode::ModalResonator {
-            num_modes: rng.range_usize(5, 11),
-            base_octave: *rng.choose(&[-1i8, 0, 0, 1]).unwrap_or(&0),
-            decay_secs: rng.range_f32(0.28, 1.8),
-            brightness: rng.range_f32(0.3, 0.9),
-            strike_drive: rng.range_f32(1.0, 2.8),
-            detune_cents: rng.range_f32(2.0, 15.0),
-            dry_exciter_mix: rng.range_f32(0.0, 0.25),
+            num_modes: rng.range_usize(5, 9),
+            base_octave: *rng.choose(&[0i8, 0, 1]).unwrap_or(&0),
+            decay_secs: rng.range_f32(0.28, 1.35),
+            brightness: rng.range_f32(0.32, 0.72),
+            strike_drive: rng.range_f32(0.85, 1.85),
+            detune_cents: rng.range_f32(2.5, 12.0),
+            dry_exciter_mix: rng.range_f32(0.0, 0.18),
         },
         5 => {
-            let carrier_rates = [0.5f32, 0.75, 1.0, 1.25, 1.5];
+            let carrier_rates = [0.75f32, 1.0, 1.25, 1.5];
             GeneratorNode::SpectralVocoder {
                 carrier_source_id: rng.range_usize(0, num_sources.max(1)),
-                carrier_stem: *rng
-                    .choose(&[StemKind::Harmonic, StemKind::Full])
-                    .unwrap_or(&StemKind::Harmonic),
+                carrier_stem: StemKind::Harmonic,
                 carrier_offset_beats: rng.range_usize(1, 16) as f32 * 0.5,
-                carrier_rate: *rng.choose(&carrier_rates).unwrap_or(&0.75),
-                bands: *rng.choose(&[12usize, 16, 20, 24]).unwrap_or(&16),
-                env_smooth_ms: rng.range_f32(18.0, 110.0),
+                carrier_rate: *rng.choose(&carrier_rates).unwrap_or(&1.0),
+                bands: *rng.choose(&[16usize, 20, 24]).unwrap_or(&20),
+                env_smooth_ms: rng.range_f32(20.0, 95.0),
             }
         }
-        _ => GeneratorNode::SubHarmonicPulse {
+        6 => GeneratorNode::SubHarmonicPulse {
+            octave: *rng.choose(&[1i8, 2]).unwrap_or(&2),
+            follow_transients: true,
+            drive: rng.range_f32(1.0, 1.65),
+            cutoff_hz: rng.range_f32(110.0, 260.0),
+            glide_ms: rng.range_f32(14.0, 80.0),
+            fifth_mix: rng.range_f32(0.05, 0.28),
+        },
+        7 => GeneratorNode::MelodicMotif {
+            steps: *rng.choose(&[8usize, 16, 16]).unwrap_or(&16),
+            density: rng.range_f32(0.42, 0.76),
+            octave: *rng.choose(&[-1i8, 0, 0, 1]).unwrap_or(&0),
+            motif_seed: rng.next_u64(),
+            source_timbre_blend: rng.range_f32(0.20, 0.65),
+            note_decay_secs: rng.range_f32(0.20, 0.72),
+            tone_hz: rng.log_range_f32(950.0, 3200.0),
+            glide_ms: rng.range_f32(0.0, 35.0),
+        },
+        8 => GeneratorNode::ChordWeaver {
+            voicing_notes: *rng.choose(&[3usize, 4, 4]).unwrap_or(&4),
+            octave: *rng.choose(&[0i8, 0, 1]).unwrap_or(&0),
+            source_blend: rng.range_f32(0.25, 0.62),
+            warmth_hz: rng.log_range_f32(850.0, 2600.0),
+            detune_cents: rng.range_f32(3.5, 13.0),
+            swell_ms: rng.range_f32(45.0, 220.0),
+            pulse_depth: rng.range_f32(0.0, 0.32),
+        },
+        _ => GeneratorNode::BassGroove {
             octave: *rng.choose(&[1i8, 2, 2]).unwrap_or(&2),
-            follow_transients: rng.chance(0.6),
-            drive: rng.range_f32(1.0, 2.4),
-            cutoff_hz: rng.range_f32(90.0, 260.0),
-            glide_ms: rng.range_f32(18.0, 120.0),
-            fifth_mix: rng.range_f32(0.0, 0.35),
+            pattern_seed: rng.next_u64(),
+            cutoff_hz: rng.log_range_f32(165.0, 420.0),
+            decay_secs: rng.range_f32(0.16, 0.38),
+            melodic_walk: rng.range_f32(0.15, 0.58),
+            warmth: rng.range_f32(1.05, 1.55),
         },
     }
 }
 
-fn random_effect(taste: &TasteProfile, rng: &mut DeterministicRng) -> EffectNode {
+fn random_effect(role: VoiceRole, taste: &TasteProfile, rng: &mut DeterministicRng) -> EffectNode {
     let names = [
         "svf_filter",
         "tape_warmth",
@@ -329,7 +444,12 @@ fn random_effect(taste: &TasteProfile, rng: &mut DeterministicRng) -> EffectNode
         "dynamic_pump",
         "iterative_drift",
     ];
-    let mut weights = [1.3f32, 1.35, 0.9, 1.25, 1.25, 1.0, 0.75, 1.0, 0.9, 1.0, 1.05];
+    // Favor lush musical space/warmth/modulation; keep industrial/lofi grime subtle & rare!
+    let mut weights = if role == VoiceRole::Bass {
+        [1.2f32, 1.4, 0.05, 0.05, 0.05, 0.15, 0.05, 0.05, 0.6, 0.8, 0.1]
+    } else {
+        [1.25f32, 1.35, 0.55, 1.55, 1.60, 1.35, 0.20, 0.30, 0.85, 0.70, 0.45]
+    };
     for (i, name) in names.iter().enumerate() {
         if let Some(&b) = taste.operator_biases.get(*name) {
             weights[i] *= b;
@@ -342,98 +462,97 @@ fn random_effect(taste: &TasteProfile, rng: &mut DeterministicRng) -> EffectNode
                 .choose(&[
                     FilterMode::LowPass,
                     FilterMode::LowPass,
+                    FilterMode::LowPass,
                     FilterMode::BandPass,
-                    FilterMode::HighPass,
-                    FilterMode::Notch,
                 ])
                 .unwrap_or(&FilterMode::LowPass),
-            cutoff_hz: rng.log_range_f32(240.0, 5200.0),
-            resonance: rng.range_f32(0.10, 0.62),
-            lfo_rate_beats: *rng.choose(&[0.5f32, 1.0, 2.0, 4.0, 8.0]).unwrap_or(&4.0),
-            lfo_depth: rng.range_f32(0.15, 1.0),
-            env_follow: rng.range_f32(-0.3, 0.8),
+            cutoff_hz: rng.log_range_f32(750.0, 5600.0),
+            resonance: rng.range_f32(0.08, 0.42),
+            lfo_rate_beats: *rng.choose(&[2.0f32, 4.0, 8.0, 16.0]).unwrap_or(&4.0),
+            lfo_depth: rng.range_f32(0.10, 0.65),
+            env_follow: rng.range_f32(0.0, 0.55),
             locked: false,
         },
         1 => EffectNode::TapeWarmth {
-            drive: rng.range_f32(1.15, 2.8),
-            wow_hz: rng.range_f32(0.2, 1.4),
-            wow_depth_ms: rng.range_f32(0.25, 2.8),
-            flutter_hz: rng.range_f32(4.5, 14.0),
-            flutter_depth_ms: rng.range_f32(0.08, 0.8),
-            hf_rolloff_hz: rng.log_range_f32(3200.0, 12000.0),
-            asymmetry: rng.range_f32(-0.14, 0.14),
+            drive: rng.range_f32(1.05, 1.75),
+            wow_hz: rng.range_f32(0.18, 0.95),
+            wow_depth_ms: rng.range_f32(0.18, 1.6),
+            flutter_hz: rng.range_f32(4.0, 10.5),
+            flutter_depth_ms: rng.range_f32(0.05, 0.38),
+            hf_rolloff_hz: rng.log_range_f32(5200.0, 13500.0),
+            asymmetry: rng.range_f32(-0.08, 0.08),
             locked: false,
         },
         2 => EffectNode::TunedComb {
-            pitch_offset_semitones: *rng.choose(&[-12.0f32, -5.0, 0.0, 7.0, 12.0]).unwrap_or(&0.0),
-            feedback: rng.range_f32(0.32, 0.72),
-            damping_hz: rng.log_range_f32(1200.0, 5500.0),
-            mix: rng.range_f32(0.18, 0.55),
+            pitch_offset_semitones: *rng.choose(&[0.0f32, 7.0, 12.0]).unwrap_or(&0.0),
+            feedback: rng.range_f32(0.24, 0.55),
+            damping_hz: rng.log_range_f32(1800.0, 5600.0),
+            mix: rng.range_f32(0.14, 0.38),
             locked: false,
         },
         3 => {
-            let beats = [0.25f32, 0.375, 0.5, 0.75, 1.0, 1.5];
+            let beats = [0.25f32, 0.375, 0.5, 0.75, 1.0];
             EffectNode::TempoDelay {
                 delay_beats_l: *rng.choose(&beats).unwrap_or(&0.5),
                 delay_beats_r: *rng.choose(&beats).unwrap_or(&0.75),
-                feedback: rng.range_f32(0.22, 0.66),
-                damping_hz: rng.log_range_f32(1400.0, 6200.0),
-                ping_pong: rng.chance(0.6),
-                mix: rng.range_f32(0.18, 0.52),
+                feedback: rng.range_f32(0.22, 0.54),
+                damping_hz: rng.log_range_f32(2000.0, 6500.0),
+                ping_pong: rng.chance(0.72),
+                mix: rng.range_f32(0.16, 0.42),
                 locked: false,
             }
         }
         4 => EffectNode::FdnReverb {
-            room_size: rng.range_f32(0.65, 1.85),
-            decay: rng.range_f32(0.38, 0.82),
-            damping_hz: rng.log_range_f32(1800.0, 7500.0),
-            shimmer_mix: rng.range_f32(0.0, 0.28),
-            modulation: rng.range_f32(0.2, 0.85),
-            mix: rng.range_f32(0.20, 0.62),
+            room_size: rng.range_f32(0.75, 1.75),
+            decay: rng.range_f32(0.40, 0.76),
+            damping_hz: rng.log_range_f32(2400.0, 7800.0),
+            shimmer_mix: rng.range_f32(0.0, 0.22),
+            modulation: rng.range_f32(0.22, 0.75),
+            mix: rng.range_f32(0.18, 0.48),
             locked: false,
         },
         5 => EffectNode::ChorusPhaser {
-            rate_hz: rng.range_f32(0.15, 2.2),
-            depth_ms: rng.range_f32(1.5, 6.5),
-            feedback: rng.range_f32(-0.35, 0.42),
-            mix: rng.range_f32(0.22, 0.58),
+            rate_hz: rng.range_f32(0.16, 1.45),
+            depth_ms: rng.range_f32(1.5, 5.2),
+            feedback: rng.range_f32(-0.22, 0.28),
+            mix: rng.range_f32(0.22, 0.50),
             locked: false,
         },
         6 => EffectNode::LoFiDecimate {
-            sample_rate_div: rng.range_f32(1.5, 6.5),
-            bit_depth: rng.range_f32(7.0, 12.5),
-            post_lpf_hz: rng.log_range_f32(2200.0, 7800.0),
-            mix: rng.range_f32(0.18, 0.65),
+            sample_rate_div: rng.range_f32(1.2, 3.0),
+            bit_depth: rng.range_f32(9.5, 13.5),
+            post_lpf_hz: rng.log_range_f32(3400.0, 8200.0),
+            mix: rng.range_f32(0.12, 0.35),
             locked: false,
         },
         7 => EffectNode::SpectralTiltShift {
-            shift_bins: rng.range_usize(0, 11) as i32 - 5,
-            tilt_db: rng.range_f32(-5.5, 3.0),
-            smear: rng.range_f32(0.15, 0.78),
-            gate_floor: rng.range_f32(0.0, 0.12),
-            mix: rng.range_f32(0.22, 0.68),
+            shift_bins: rng.range_usize(0, 5) as i32 - 2,
+            tilt_db: rng.range_f32(-2.5, 3.0),
+            smear: rng.range_f32(0.15, 0.60),
+            gate_floor: rng.range_f32(0.0, 0.08),
+            mix: rng.range_f32(0.15, 0.45),
             locked: false,
         },
         8 => EffectNode::StereoSculpt {
-            width: rng.range_f32(0.55, 1.65),
-            pan: rng.range_f32(-0.35, 0.35),
-            haas_ms: rng.range_f32(-8.0, 8.0),
-            mono_bass_hz: rng.range_f32(90.0, 200.0),
+            width: rng.range_f32(0.75, 1.50),
+            pan: rng.range_f32(-0.28, 0.28),
+            haas_ms: rng.range_f32(-5.5, 5.5),
+            mono_bass_hz: rng.range_f32(115.0, 190.0),
             locked: false,
         },
         9 => EffectNode::DynamicPump {
-            rate_beats: *rng.choose(&[0.5f32, 1.0, 1.0, 2.0]).unwrap_or(&1.0),
-            depth: rng.range_f32(0.22, 0.72),
-            shape: rng.range_f32(0.65, 2.2),
-            swing: rng.range_f32(-0.10, 0.12),
+            rate_beats: *rng.choose(&[1.0f32, 1.0, 2.0]).unwrap_or(&1.0),
+            depth: rng.range_f32(0.16, 0.48),
+            shape: rng.range_f32(0.8, 1.8),
+            swing: rng.range_f32(-0.06, 0.08),
             locked: false,
         },
         _ => EffectNode::IterativeDrift {
-            iterations: rng.range_usize(2, 5) as u8,
-            smear: rng.range_f32(0.2, 0.8),
-            tape_drive: rng.range_f32(1.15, 2.1),
-            pitch_drift_cents: rng.range_f32(-14.0, 14.0),
-            dna_reinject: rng.range_f32(0.12, 0.36),
+            iterations: rng.range_usize(2, 4) as u8,
+            smear: rng.range_f32(0.2, 0.55),
+            tape_drive: rng.range_f32(1.08, 1.55),
+            pitch_drift_cents: rng.range_f32(-9.0, 9.0),
+            dna_reinject: rng.range_f32(0.22, 0.45),
             locked: false,
         },
     }
@@ -441,27 +560,26 @@ fn random_effect(taste: &TasteProfile, rng: &mut DeterministicRng) -> EffectNode
 
 fn random_macro_curve(rng: &mut DeterministicRng) -> MacroCurve {
     match rng.range_usize(0, 5) {
-        0 => MacroCurve::Steady,
-        1 => MacroCurve::SlowBreathe {
-            cycles: rng.range_f32(0.5, 2.5),
-            depth: rng.range_f32(0.18, 0.58),
+        0 | 1 => MacroCurve::Steady,
+        2 => MacroCurve::SlowBreathe {
+            cycles: rng.range_f32(0.5, 2.0),
+            depth: rng.range_f32(0.12, 0.38),
             phase: rng.f32(),
         },
-        2 => MacroCurve::RiseIn {
-            curve: rng.range_f32(0.7, 2.0),
-        },
         3 => MacroCurve::DropAndReturn {
-            dip_pos: rng.range_f32(0.3, 0.75),
-            dip_depth: rng.range_f32(0.25, 0.65),
+            dip_pos: rng.range_f32(0.45, 0.72),
+            dip_depth: rng.range_f32(0.18, 0.42),
         },
         _ => MacroCurve::PhrasePulse {
-            bars: *rng.choose(&[1.0f32, 2.0, 4.0]).unwrap_or(&2.0),
-            depth: rng.range_f32(0.18, 0.52),
+            bars: *rng.choose(&[2.0f32, 4.0]).unwrap_or(&4.0),
+            depth: rng.range_f32(0.12, 0.35),
         },
     }
 }
 
-/// Mutate a parent Genome while strictly respecting all locked invariants.
+/// Mutate a parent Genome while strictly respecting ALL locked invariants
+/// (`global_locked`, `arrangement.chords_locked`, `arrangement.form_locked`,
+/// `voice.locked`, `voice.generator_locked`, and per-effect `effect.is_locked()`).
 #[allow(clippy::too_many_arguments)]
 pub fn mutate_genome(
     parent: &Genome,
@@ -490,18 +608,40 @@ pub fn mutate_genome(
         g.mutation_count += 1;
         let roll = rng.f32();
 
-        if roll < 0.12 && !g.global_locked {
-            // Mutate global tempo/pitch/scale invariants
-            match rng.range_usize(0, 3) {
-                0 => g.tempo_mult = *rng.choose(TEMPO_MULTS).unwrap_or(&g.tempo_mult),
-                1 => {
+        if roll < 0.14 {
+            // Mutate unlocked global timing or unlocked arrangement (chords / phrase form)
+            match rng.range_usize(0, 5) {
+                0 if !g.global_locked => {
+                    g.tempo_mult = *rng.choose(TEMPO_MULTS).unwrap_or(&g.tempo_mult)
+                }
+                1 if !g.global_locked => {
                     g.pitch_transpose_semitones =
                         *rng.choose(TRANSPOSE_STEPS).unwrap_or(&g.pitch_transpose_semitones)
                 }
-                _ => g.scale_mode = *rng.choose(SCALE_MODES).unwrap_or(&g.scale_mode),
+                2 if !g.global_locked => {
+                    g.scale_mode = *rng.choose(SCALE_MODES).unwrap_or(&g.scale_mode)
+                }
+                3 if !g.arrangement.chords_locked => {
+                    if rng.chance(0.55) {
+                        let p = *rng.choose(CHORD_PROGRESSIONS).unwrap_or(&CHORD_PROGRESSIONS[0]);
+                        g.arrangement.chord_progression = p.to_vec();
+                    } else if !g.arrangement.chord_progression.is_empty() {
+                        // Mutate one non-root chord step (keeps home chord on bar 1!)
+                        let len = g.arrangement.chord_progression.len();
+                        let idx = if len > 1 { rng.range_usize(1, len) } else { 0 };
+                        g.arrangement.chord_progression[idx] =
+                            *rng.choose(&[0i8, 2, 3, 4, 5, 6]).unwrap_or(&5);
+                    }
+                }
+                _ if !g.arrangement.form_locked => {
+                    g.arrangement.form = *rng.choose(PHRASE_FORMS).unwrap_or(&PhraseForm::ThemeReturn);
+                    g.arrangement.evolution_depth =
+                        jitter_f32(g.arrangement.evolution_depth, 0.35, 0.90, s, rng);
+                }
+                _ => {}
             }
         } else if roll < 0.62 {
-            // Jitter parameters on an unlocked voice
+            // Jitter parameters on an unlocked voice (respects `generator_locked` inside!)
             let unlocked: Vec<usize> = g
                 .voices
                 .iter()
@@ -512,7 +652,7 @@ pub fn mutate_genome(
             if let Some(&vi) = rng.choose(&unlocked) {
                 jitter_voice(&mut g.voices[vi], num_sources, s, rng);
             }
-        } else if roll < 0.80 {
+        } else if roll < 0.82 {
             // Structural effect chain mutation on an unlocked voice or master bus
             let unlocked: Vec<usize> = g
                 .voices
@@ -521,28 +661,33 @@ pub fn mutate_genome(
                 .filter(|(_, v)| !v.locked)
                 .map(|(i, _)| i)
                 .collect();
-            if !unlocked.is_empty() && rng.chance(0.78) {
+            if !unlocked.is_empty() && rng.chance(0.80) {
                 let vi = *rng.choose(&unlocked).unwrap();
-                mutate_effect_chain(&mut g.voices[vi].chain, 4, taste, rng);
+                let role = g.voices[vi].effective_role();
+                mutate_effect_chain(&mut g.voices[vi].chain, 3, role, taste, rng);
             } else {
-                mutate_effect_chain(&mut g.master_chain, 3, taste, rng);
+                mutate_effect_chain(&mut g.master_chain, 3, VoiceRole::Atmosphere, taste, rng);
             }
-        } else if roll < 0.92 {
-            // Swap generator or macro curve on an unlocked voice (or inject a plugin voice)
-            let unlocked: Vec<usize> = g
+        } else if roll < 0.93 {
+            // Swap generator or macro curve on a voice that is NEITHER locked NOR generator_locked!
+            let swappable: Vec<usize> = g
                 .voices
                 .iter()
                 .enumerate()
-                .filter(|(_, v)| !v.locked)
+                .filter(|(_, v)| !v.locked && !v.generator_locked)
                 .map(|(i, _)| i)
                 .collect();
-            if let Some(&vi) = rng.choose(&unlocked) {
-                if !plugins.is_empty() && rng.chance(0.25) {
+            if let Some(&vi) = rng.choose(&swappable) {
+                if !plugins.is_empty() && rng.chance(0.28) {
                     if let Some(p) = rng.choose(plugins) {
                         if let Some(pv) = rng.choose(&p.voices) {
                             let mut nv = pv.clone();
                             nv.locked = false;
+                            nv.generator_locked = false;
                             nv.source_id %= num_sources.max(1);
+                            if nv.role.is_none() {
+                                nv.role = Some(VoiceRole::infer_from_generator(&nv.generator));
+                            }
                             g.voices[vi] = nv;
                             if !g.plugins_used.contains(&p.name) {
                                 g.plugins_used.push(p.name.clone());
@@ -550,27 +695,28 @@ pub fn mutate_genome(
                         }
                     }
                 } else if rng.chance(0.65) {
-                    g.voices[vi].generator = random_generator(vi, num_sources, taste, rng);
+                    let new_gen = random_generator(vi, num_sources, taste, rng);
+                    g.voices[vi].role = Some(VoiceRole::infer_from_generator(&new_gen));
+                    g.voices[vi].generator = new_gen;
                 } else {
                     g.voices[vi].macro_curve = random_macro_curve(rng);
                 }
             }
         } else {
-            // Add or prune a voice (staying within 2..=4 voices, never pruning locked voices!)
-            if g.voices.len() < 4 && rng.chance(0.55) {
+            // Add or prune an unlocked voice (staying within 2..=4 voices, never touching locked voices!)
+            if g.voices.len() < 4 && rng.chance(0.60) {
                 let nv = random_voice(g.voices.len(), num_sources, taste, rng);
                 g.voices.push(nv);
             } else if g.voices.len() > 2 {
-                let unlocked: Vec<usize> = g
+                let removable: Vec<usize> = g
                     .voices
                     .iter()
                     .enumerate()
-                    .filter(|(_, v)| !v.locked)
+                    .filter(|(_, v)| !v.locked && !v.generator_locked)
                     .map(|(i, _)| i)
                     .collect();
-                if let Some(&vi) = rng.choose(&unlocked) {
+                if let Some(&vi) = rng.choose(&removable) {
                     g.voices.remove(vi);
-                    // Clean up any stale sidechain pointers.
                     let vlen = g.voices.len();
                     for v in &mut g.voices {
                         if let Some(sc) = v.sidechain_from {
@@ -591,13 +737,14 @@ pub fn mutate_genome(
 fn mutate_effect_chain(
     chain: &mut Vec<EffectNode>,
     max_len: usize,
+    role: VoiceRole,
     taste: &TasteProfile,
     rng: &mut DeterministicRng,
 ) {
     let action = rng.range_usize(0, 3);
     if action == 0 && chain.len() < max_len {
         let pos = rng.range_usize(0, chain.len() + 1);
-        chain.insert(pos, random_effect(taste, rng));
+        chain.insert(pos, random_effect(role, taste, rng));
     } else if action == 1 && !chain.is_empty() {
         let unlocked: Vec<usize> = chain
             .iter()
@@ -606,7 +753,7 @@ fn mutate_effect_chain(
             .map(|(i, _)| i)
             .collect();
         if let Some(&idx) = rng.choose(&unlocked) {
-            chain[idx] = random_effect(taste, rng);
+            chain[idx] = random_effect(role, taste, rng);
         }
     } else if chain.len() > 1 {
         let unlocked: Vec<usize> = chain
@@ -627,127 +774,170 @@ fn jitter_f32(val: f32, lo: f32, hi: f32, scale: f32, rng: &mut DeterministicRng
 }
 
 fn jitter_voice(v: &mut VoiceSpec, num_sources: usize, s: f32, rng: &mut DeterministicRng) {
-    if rng.chance(0.45) {
-        v.gain_db = jitter_f32(v.gain_db, -12.0, 3.0, s, rng);
+    if rng.chance(0.40) {
+        v.gain_db = jitter_f32(v.gain_db, -6.5, 2.0, s, rng);
     }
-    if rng.chance(0.35) {
-        v.pan = jitter_f32(v.pan, -0.75, 0.75, s, rng);
+    if rng.chance(0.32) && v.effective_role() != VoiceRole::Bass {
+        v.pan = jitter_f32(v.pan, -0.60, 0.60, s, rng);
     }
-    if rng.chance(0.20) {
-        v.stem = *rng
-            .choose(&[StemKind::Full, StemKind::Harmonic, StemKind::Percussive])
-            .unwrap_or(&v.stem);
-    }
-    if num_sources > 1 && rng.chance(0.25) {
-        v.source_id = rng.range_usize(0, num_sources);
-    }
-    if rng.chance(0.18) {
-        if v.sidechain_from.is_some() && rng.chance(0.4) {
-            v.sidechain_from = None;
-        } else {
-            v.sidechain_depth = jitter_f32(v.sidechain_depth, 0.15, 0.72, s, rng);
+
+    if !v.generator_locked {
+        if rng.chance(0.16) {
+            v.stem = *rng
+                .choose(&[StemKind::Full, StemKind::Harmonic, StemKind::Percussive])
+                .unwrap_or(&v.stem);
+        }
+        if num_sources > 1 && rng.chance(0.25) {
+            v.source_id = rng.range_usize(0, num_sources);
+        }
+
+        match &mut v.generator {
+            GeneratorNode::DirectVarispeed {
+                rate,
+                offset_beats,
+                reverse,
+            } => {
+                if rng.chance(0.35) {
+                    let rates = [0.5f32, 0.75, 0.8909, 1.0, 1.1225, 1.3348, 1.5];
+                    *rate = *rng.choose(&rates).unwrap_or(rate);
+                }
+                *offset_beats = jitter_f32(*offset_beats, 0.0, 16.0, s, rng);
+                if rng.chance(0.15) {
+                    *reverse = !*reverse;
+                }
+            }
+            GeneratorNode::BeatSlicer {
+                euclidean_pulses,
+                steps,
+                pattern_seed,
+                reverse_chance,
+                stutter_chance,
+                slice_fade_ms,
+                ..
+            } => {
+                if rng.chance(0.40) {
+                    *pattern_seed = rng.next_u64();
+                }
+                if rng.chance(0.35) {
+                    *euclidean_pulses = rng.range_usize((*steps / 3).max(2), (*steps * 3 / 4).max(3) + 1);
+                }
+                *reverse_chance = jitter_f32(*reverse_chance, 0.0, 0.28, s, rng);
+                *stutter_chance = jitter_f32(*stutter_chance, 0.0, 0.18, s, rng);
+                *slice_fade_ms = jitter_f32(*slice_fade_ms, 6.0, 26.0, s, rng);
+            }
+            GeneratorNode::GranularCloud {
+                grain_ms,
+                density_hz,
+                scatter,
+                reverse_chance,
+                stereo_spread,
+                drift_speed,
+                ..
+            } => {
+                *grain_ms = jitter_f32(*grain_ms, 65.0, 280.0, s, rng);
+                *density_hz = jitter_f32(*density_hz, 6.0, 26.0, s, rng);
+                *scatter = jitter_f32(*scatter, 0.05, 0.75, s, rng);
+                *reverse_chance = jitter_f32(*reverse_chance, 0.0, 0.42, s, rng);
+                *stereo_spread = jitter_f32(*stereo_spread, 0.2, 0.88, s, rng);
+                *drift_speed = jitter_f32(*drift_speed, 0.1, 1.0, s, rng);
+            }
+            GeneratorNode::SpectralStretch {
+                stretch,
+                phase_randomness,
+                shimmer_octave_mix,
+                offset_ratio,
+                ..
+            } => {
+                *stretch = jitter_f32(*stretch, 1.6, 8.0, s, rng);
+                *phase_randomness = jitter_f32(*phase_randomness, 0.35, 0.95, s, rng);
+                *shimmer_octave_mix = jitter_f32(*shimmer_octave_mix, 0.0, 0.42, s, rng);
+                *offset_ratio = jitter_f32(*offset_ratio, 0.0, 0.85, s, rng);
+            }
+            GeneratorNode::ModalResonator {
+                decay_secs,
+                brightness,
+                strike_drive,
+                detune_cents,
+                dry_exciter_mix,
+                ..
+            } => {
+                *decay_secs = jitter_f32(*decay_secs, 0.22, 1.65, s, rng);
+                *brightness = jitter_f32(*brightness, 0.25, 0.78, s, rng);
+                *strike_drive = jitter_f32(*strike_drive, 0.75, 2.0, s, rng);
+                *detune_cents = jitter_f32(*detune_cents, 1.5, 14.0, s, rng);
+                *dry_exciter_mix = jitter_f32(*dry_exciter_mix, 0.0, 0.22, s, rng);
+            }
+            GeneratorNode::SpectralVocoder {
+                carrier_offset_beats,
+                env_smooth_ms,
+                ..
+            } => {
+                *carrier_offset_beats = jitter_f32(*carrier_offset_beats, 0.0, 16.0, s, rng);
+                *env_smooth_ms = jitter_f32(*env_smooth_ms, 15.0, 120.0, s, rng);
+            }
+            GeneratorNode::SubHarmonicPulse {
+                drive,
+                cutoff_hz,
+                glide_ms,
+                fifth_mix,
+                ..
+            } => {
+                *drive = jitter_f32(*drive, 0.95, 1.9, s, rng);
+                *cutoff_hz = jitter_f32(*cutoff_hz, 95.0, 290.0, s, rng);
+                *glide_ms = jitter_f32(*glide_ms, 12.0, 110.0, s, rng);
+                *fifth_mix = jitter_f32(*fifth_mix, 0.0, 0.32, s, rng);
+            }
+            GeneratorNode::MelodicMotif {
+                density,
+                motif_seed,
+                source_timbre_blend,
+                note_decay_secs,
+                tone_hz,
+                glide_ms,
+                ..
+            } => {
+                if rng.chance(0.32 * s) {
+                    *motif_seed = rng.next_u64();
+                }
+                *density = jitter_f32(*density, 0.36, 0.82, s, rng);
+                *source_timbre_blend = jitter_f32(*source_timbre_blend, 0.15, 0.72, s, rng);
+                *note_decay_secs = jitter_f32(*note_decay_secs, 0.16, 0.88, s, rng);
+                *tone_hz = jitter_f32(*tone_hz, 750.0, 3800.0, s, rng);
+                *glide_ms = jitter_f32(*glide_ms, 0.0, 48.0, s, rng);
+            }
+            GeneratorNode::ChordWeaver {
+                source_blend,
+                warmth_hz,
+                detune_cents,
+                swell_ms,
+                pulse_depth,
+                ..
+            } => {
+                *source_blend = jitter_f32(*source_blend, 0.18, 0.68, s, rng);
+                *warmth_hz = jitter_f32(*warmth_hz, 680.0, 3100.0, s, rng);
+                *detune_cents = jitter_f32(*detune_cents, 2.0, 15.0, s, rng);
+                *swell_ms = jitter_f32(*swell_ms, 35.0, 280.0, s, rng);
+                *pulse_depth = jitter_f32(*pulse_depth, 0.0, 0.42, s, rng);
+            }
+            GeneratorNode::BassGroove {
+                pattern_seed,
+                cutoff_hz,
+                decay_secs,
+                melodic_walk,
+                warmth,
+                ..
+            } => {
+                if rng.chance(0.30 * s) {
+                    *pattern_seed = rng.next_u64();
+                }
+                *cutoff_hz = jitter_f32(*cutoff_hz, 140.0, 460.0, s, rng);
+                *decay_secs = jitter_f32(*decay_secs, 0.13, 0.44, s, rng);
+                *melodic_walk = jitter_f32(*melodic_walk, 0.05, 0.65, s, rng);
+                *warmth = jitter_f32(*warmth, 1.0, 1.75, s, rng);
+            }
         }
     }
 
-    match &mut v.generator {
-        GeneratorNode::DirectVarispeed {
-            rate,
-            offset_beats,
-            reverse,
-        } => {
-            if rng.chance(0.4) {
-                let rates = [0.5f32, 0.6667, 0.75, 0.8909, 1.0, 1.1225, 1.3348, 1.5];
-                *rate = *rng.choose(&rates).unwrap_or(rate);
-            }
-            *offset_beats = jitter_f32(*offset_beats, 0.0, 16.0, s, rng);
-            if rng.chance(0.2) {
-                *reverse = !*reverse;
-            }
-        }
-        GeneratorNode::BeatSlicer {
-            euclidean_pulses,
-            steps,
-            pattern_seed,
-            reverse_chance,
-            stutter_chance,
-            slice_fade_ms,
-            ..
-        } => {
-            if rng.chance(0.45) {
-                *pattern_seed = rng.next_u64();
-            }
-            if rng.chance(0.4) {
-                *euclidean_pulses = rng.range_usize((*steps / 3).max(2), *steps + 1);
-            }
-            *reverse_chance = jitter_f32(*reverse_chance, 0.0, 0.6, s, rng);
-            *stutter_chance = jitter_f32(*stutter_chance, 0.0, 0.35, s, rng);
-            *slice_fade_ms = jitter_f32(*slice_fade_ms, 3.0, 22.0, s, rng);
-        }
-        GeneratorNode::GranularCloud {
-            grain_ms,
-            density_hz,
-            scatter,
-            reverse_chance,
-            stereo_spread,
-            drift_speed,
-            ..
-        } => {
-            *grain_ms = jitter_f32(*grain_ms, 45.0, 260.0, s, rng);
-            *density_hz = jitter_f32(*density_hz, 6.0, 32.0, s, rng);
-            *scatter = jitter_f32(*scatter, 0.05, 0.95, s, rng);
-            *reverse_chance = jitter_f32(*reverse_chance, 0.0, 0.6, s, rng);
-            *stereo_spread = jitter_f32(*stereo_spread, 0.15, 0.95, s, rng);
-            *drift_speed = jitter_f32(*drift_speed, 0.1, 1.2, s, rng);
-        }
-        GeneratorNode::SpectralStretch {
-            stretch,
-            phase_randomness,
-            shimmer_octave_mix,
-            offset_ratio,
-            ..
-        } => {
-            *stretch = jitter_f32(*stretch, 1.4, 8.5, s, rng);
-            *phase_randomness = jitter_f32(*phase_randomness, 0.35, 1.0, s, rng);
-            *shimmer_octave_mix = jitter_f32(*shimmer_octave_mix, 0.0, 0.45, s, rng);
-            *offset_ratio = jitter_f32(*offset_ratio, 0.0, 0.85, s, rng);
-        }
-        GeneratorNode::ModalResonator {
-            decay_secs,
-            brightness,
-            strike_drive,
-            detune_cents,
-            dry_exciter_mix,
-            ..
-        } => {
-            *decay_secs = jitter_f32(*decay_secs, 0.2, 2.2, s, rng);
-            *brightness = jitter_f32(*brightness, 0.2, 0.95, s, rng);
-            *strike_drive = jitter_f32(*strike_drive, 0.8, 3.2, s, rng);
-            *detune_cents = jitter_f32(*detune_cents, 1.0, 18.0, s, rng);
-            *dry_exciter_mix = jitter_f32(*dry_exciter_mix, 0.0, 0.35, s, rng);
-        }
-        GeneratorNode::SpectralVocoder {
-            carrier_offset_beats,
-            env_smooth_ms,
-            ..
-        } => {
-            *carrier_offset_beats = jitter_f32(*carrier_offset_beats, 0.0, 16.0, s, rng);
-            *env_smooth_ms = jitter_f32(*env_smooth_ms, 12.0, 140.0, s, rng);
-        }
-        GeneratorNode::SubHarmonicPulse {
-            drive,
-            cutoff_hz,
-            glide_ms,
-            fifth_mix,
-            ..
-        } => {
-            *drive = jitter_f32(*drive, 0.9, 2.8, s, rng);
-            *cutoff_hz = jitter_f32(*cutoff_hz, 75.0, 320.0, s, rng);
-            *glide_ms = jitter_f32(*glide_ms, 10.0, 160.0, s, rng);
-            *fifth_mix = jitter_f32(*fifth_mix, 0.0, 0.42, s, rng);
-        }
-    }
-
-    // Jitter one unlocked effect in chain
     for fx in &mut v.chain {
         if fx.is_locked() || !rng.chance(0.55) {
             continue;
@@ -765,10 +955,10 @@ fn jitter_effect(fx: &mut EffectNode, s: f32, rng: &mut DeterministicRng) {
             env_follow,
             ..
         } => {
-            *cutoff_hz = jitter_f32(*cutoff_hz, 160.0, 6800.0, s, rng);
-            *resonance = jitter_f32(*resonance, 0.08, 0.68, s, rng);
-            *lfo_depth = jitter_f32(*lfo_depth, 0.0, 1.2, s, rng);
-            *env_follow = jitter_f32(*env_follow, -0.4, 0.9, s, rng);
+            *cutoff_hz = jitter_f32(*cutoff_hz, 480.0, 6500.0, s, rng);
+            *resonance = jitter_f32(*resonance, 0.06, 0.48, s, rng);
+            *lfo_depth = jitter_f32(*lfo_depth, 0.0, 0.85, s, rng);
+            *env_follow = jitter_f32(*env_follow, -0.2, 0.65, s, rng);
         }
         EffectNode::TapeWarmth {
             drive,
@@ -777,10 +967,10 @@ fn jitter_effect(fx: &mut EffectNode, s: f32, rng: &mut DeterministicRng) {
             hf_rolloff_hz,
             ..
         } => {
-            *drive = jitter_f32(*drive, 1.0, 3.0, s, rng);
-            *wow_depth_ms = jitter_f32(*wow_depth_ms, 0.1, 3.2, s, rng);
-            *flutter_depth_ms = jitter_f32(*flutter_depth_ms, 0.05, 1.0, s, rng);
-            *hf_rolloff_hz = jitter_f32(*hf_rolloff_hz, 2800.0, 13000.0, s, rng);
+            *drive = jitter_f32(*drive, 1.0, 1.95, s, rng);
+            *wow_depth_ms = jitter_f32(*wow_depth_ms, 0.1, 2.0, s, rng);
+            *flutter_depth_ms = jitter_f32(*flutter_depth_ms, 0.04, 0.50, s, rng);
+            *hf_rolloff_hz = jitter_f32(*hf_rolloff_hz, 4200.0, 14000.0, s, rng);
         }
         EffectNode::TunedComb {
             feedback,
@@ -788,9 +978,9 @@ fn jitter_effect(fx: &mut EffectNode, s: f32, rng: &mut DeterministicRng) {
             mix,
             ..
         } => {
-            *feedback = jitter_f32(*feedback, 0.25, 0.74, s, rng);
-            *damping_hz = jitter_f32(*damping_hz, 1000.0, 6000.0, s, rng);
-            *mix = jitter_f32(*mix, 0.12, 0.62, s, rng);
+            *feedback = jitter_f32(*feedback, 0.20, 0.60, s, rng);
+            *damping_hz = jitter_f32(*damping_hz, 1400.0, 6000.0, s, rng);
+            *mix = jitter_f32(*mix, 0.10, 0.44, s, rng);
         }
         EffectNode::TempoDelay {
             feedback,
@@ -798,9 +988,9 @@ fn jitter_effect(fx: &mut EffectNode, s: f32, rng: &mut DeterministicRng) {
             mix,
             ..
         } => {
-            *feedback = jitter_f32(*feedback, 0.15, 0.68, s, rng);
-            *damping_hz = jitter_f32(*damping_hz, 1200.0, 7000.0, s, rng);
-            *mix = jitter_f32(*mix, 0.12, 0.58, s, rng);
+            *feedback = jitter_f32(*feedback, 0.15, 0.58, s, rng);
+            *damping_hz = jitter_f32(*damping_hz, 1600.0, 7200.0, s, rng);
+            *mix = jitter_f32(*mix, 0.12, 0.46, s, rng);
         }
         EffectNode::FdnReverb {
             room_size,
@@ -810,11 +1000,11 @@ fn jitter_effect(fx: &mut EffectNode, s: f32, rng: &mut DeterministicRng) {
             mix,
             ..
         } => {
-            *room_size = jitter_f32(*room_size, 0.55, 2.0, s, rng);
-            *decay = jitter_f32(*decay, 0.3, 0.84, s, rng);
-            *damping_hz = jitter_f32(*damping_hz, 1500.0, 8200.0, s, rng);
-            *shimmer_mix = jitter_f32(*shimmer_mix, 0.0, 0.32, s, rng);
-            *mix = jitter_f32(*mix, 0.12, 0.68, s, rng);
+            *room_size = jitter_f32(*room_size, 0.60, 1.90, s, rng);
+            *decay = jitter_f32(*decay, 0.30, 0.80, s, rng);
+            *damping_hz = jitter_f32(*damping_hz, 2000.0, 8400.0, s, rng);
+            *shimmer_mix = jitter_f32(*shimmer_mix, 0.0, 0.25, s, rng);
+            *mix = jitter_f32(*mix, 0.12, 0.55, s, rng);
         }
         EffectNode::ChorusPhaser {
             rate_hz,
@@ -823,10 +1013,10 @@ fn jitter_effect(fx: &mut EffectNode, s: f32, rng: &mut DeterministicRng) {
             mix,
             ..
         } => {
-            *rate_hz = jitter_f32(*rate_hz, 0.1, 3.0, s, rng);
-            *depth_ms = jitter_f32(*depth_ms, 1.0, 7.5, s, rng);
-            *feedback = jitter_f32(*feedback, -0.45, 0.45, s, rng);
-            *mix = jitter_f32(*mix, 0.15, 0.65, s, rng);
+            *rate_hz = jitter_f32(*rate_hz, 0.1, 2.0, s, rng);
+            *depth_ms = jitter_f32(*depth_ms, 1.2, 6.0, s, rng);
+            *feedback = jitter_f32(*feedback, -0.30, 0.35, s, rng);
+            *mix = jitter_f32(*mix, 0.15, 0.55, s, rng);
         }
         EffectNode::LoFiDecimate {
             sample_rate_div,
@@ -835,10 +1025,10 @@ fn jitter_effect(fx: &mut EffectNode, s: f32, rng: &mut DeterministicRng) {
             mix,
             ..
         } => {
-            *sample_rate_div = jitter_f32(*sample_rate_div, 1.2, 7.5, s, rng);
-            *bit_depth = jitter_f32(*bit_depth, 6.5, 13.0, s, rng);
-            *post_lpf_hz = jitter_f32(*post_lpf_hz, 1800.0, 8500.0, s, rng);
-            *mix = jitter_f32(*mix, 0.15, 0.70, s, rng);
+            *sample_rate_div = jitter_f32(*sample_rate_div, 1.1, 3.5, s, rng);
+            *bit_depth = jitter_f32(*bit_depth, 9.0, 14.0, s, rng);
+            *post_lpf_hz = jitter_f32(*post_lpf_hz, 2800.0, 8500.0, s, rng);
+            *mix = jitter_f32(*mix, 0.10, 0.40, s, rng);
         }
         EffectNode::SpectralTiltShift {
             tilt_db,
@@ -847,10 +1037,10 @@ fn jitter_effect(fx: &mut EffectNode, s: f32, rng: &mut DeterministicRng) {
             mix,
             ..
         } => {
-            *tilt_db = jitter_f32(*tilt_db, -6.0, 3.5, s, rng);
-            *smear = jitter_f32(*smear, 0.05, 0.82, s, rng);
-            *gate_floor = jitter_f32(*gate_floor, 0.0, 0.14, s, rng);
-            *mix = jitter_f32(*mix, 0.15, 0.75, s, rng);
+            *tilt_db = jitter_f32(*tilt_db, -3.5, 3.5, s, rng);
+            *smear = jitter_f32(*smear, 0.05, 0.65, s, rng);
+            *gate_floor = jitter_f32(*gate_floor, 0.0, 0.10, s, rng);
+            *mix = jitter_f32(*mix, 0.12, 0.50, s, rng);
         }
         EffectNode::StereoSculpt {
             width,
@@ -858,16 +1048,16 @@ fn jitter_effect(fx: &mut EffectNode, s: f32, rng: &mut DeterministicRng) {
             mono_bass_hz,
             ..
         } => {
-            *width = jitter_f32(*width, 0.5, 1.7, s, rng);
-            *haas_ms = jitter_f32(*haas_ms, -10.0, 10.0, s, rng);
-            *mono_bass_hz = jitter_f32(*mono_bass_hz, 80.0, 220.0, s, rng);
+            *width = jitter_f32(*width, 0.65, 1.55, s, rng);
+            *haas_ms = jitter_f32(*haas_ms, -7.0, 7.0, s, rng);
+            *mono_bass_hz = jitter_f32(*mono_bass_hz, 100.0, 210.0, s, rng);
         }
         EffectNode::DynamicPump {
             depth, shape, swing, ..
         } => {
-            *depth = jitter_f32(*depth, 0.15, 0.75, s, rng);
-            *shape = jitter_f32(*shape, 0.55, 2.4, s, rng);
-            *swing = jitter_f32(*swing, -0.14, 0.14, s, rng);
+            *depth = jitter_f32(*depth, 0.12, 0.55, s, rng);
+            *shape = jitter_f32(*shape, 0.65, 2.0, s, rng);
+            *swing = jitter_f32(*swing, -0.08, 0.10, s, rng);
         }
         EffectNode::IterativeDrift {
             smear,
@@ -876,16 +1066,16 @@ fn jitter_effect(fx: &mut EffectNode, s: f32, rng: &mut DeterministicRng) {
             dna_reinject,
             ..
         } => {
-            *smear = jitter_f32(*smear, 0.1, 0.85, s, rng);
-            *tape_drive = jitter_f32(*tape_drive, 1.1, 2.3, s, rng);
-            *pitch_drift_cents = jitter_f32(*pitch_drift_cents, -18.0, 18.0, s, rng);
-            *dna_reinject = jitter_f32(*dna_reinject, 0.10, 0.40, s, rng);
+            *smear = jitter_f32(*smear, 0.12, 0.62, s, rng);
+            *tape_drive = jitter_f32(*tape_drive, 1.05, 1.65, s, rng);
+            *pitch_drift_cents = jitter_f32(*pitch_drift_cents, -10.0, 10.0, s, rng);
+            *dna_reinject = jitter_f32(*dna_reinject, 0.18, 0.48, s, rng);
         }
     }
 }
 
-/// Musical recombination: cross-breeds voices & master glue from two elite parents
-/// while keeping locked invariants from Parent A intact.
+/// Musical recombination: cross-breeds voices & arrangement from two elite parents
+/// while keeping ALL locked invariants from Parent A strictly intact.
 pub fn crossover_genomes(
     parent_a: &Genome,
     parent_b: &Genome,
@@ -908,12 +1098,18 @@ pub fn crossover_genomes(
         child.tempo_mult = parent_b.tempo_mult;
         child.scale_mode = parent_b.scale_mode;
     }
+    if !child.arrangement.chords_locked && rng.chance(0.45) {
+        child.arrangement.chord_progression = parent_b.arrangement.chord_progression.clone();
+        child.arrangement.beats_per_chord = parent_b.arrangement.beats_per_chord;
+    }
+    if !child.arrangement.form_locked && rng.chance(0.45) {
+        child.arrangement.form = parent_b.arrangement.form;
+    }
 
-    // Splice unlocked voices from Parent B into Child.
     let target_len = child.voices.len().max(2).min(4);
     for i in 0..target_len {
         if let Some(v_a) = child.voices.get(i) {
-            if v_a.locked {
+            if v_a.locked || v_a.generator_locked {
                 continue;
             }
         }
@@ -921,6 +1117,7 @@ pub fn crossover_genomes(
             let pick_b = &parent_b.voices[rng.range_usize(0, parent_b.voices.len())];
             let mut imported = pick_b.clone();
             imported.locked = false;
+            imported.generator_locked = false;
             imported.name = format!("voice_{i}");
             if i < child.voices.len() {
                 child.voices[i] = imported;
@@ -931,7 +1128,10 @@ pub fn crossover_genomes(
     }
 
     if rng.chance(0.5) && !parent_b.master_chain.is_empty() {
-        child.master_chain = parent_b.master_chain.clone();
+        let any_locked = child.master_chain.iter().any(|e| e.is_locked());
+        if !any_locked {
+            child.master_chain = parent_b.master_chain.clone();
+        }
     }
 
     for p in &parent_b.plugins_used {

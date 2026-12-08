@@ -1,60 +1,82 @@
 # AudioAfterglow
 
-**AudioAfterglow** is a deterministic, parallel & GPU-accelerated evolutionary audio fuzzing engine written in Rust. Feed one or more source audio tracks in, let the harness mutate musical DSP/structural graphs at massive scale under psychoacoustic ear-safety sanitizers, and map out distinct musical "gravity wells"—outputs radically transformed from the original yet carrying its harmonic, rhythmic, and timbral DNA.
+**AudioAfterglow** is a deterministic, parallel & GPU-accelerated evolutionary audio fuzzing and **Recursive Invariant Discovery** engine written in Rust. Feed one or more source audio tracks in, let the harness mutate musical DSP/structural graphs at massive scale under psychoacoustic ear-safety sanitizers, and interactively discover, pin, and recurse deeper into musical "gravity wells"—outputs radically transformed from the original yet carrying its harmonic, melodic, rhythmic, and timbral DNA.
 
 ## Core Architecture
 
 Workspace crates are cleanly decoupled so the CLI and any future REST API or GUI share the exact same library engine:
 
-- `afterglow-core`: Seeded order-independent PRNG (`BLAKE3` + `ChaCha8`), N-track native `SourceBank`, multi-voice `Genome` audio DAG + bounded iterative drift schema, declarative `.toml` macro plugins, metrics, and adaptive `TasteProfile`.
-- `afterglow-dsp`: Multi-format decoder (`symphonia`), 24-bit WAV export (`hound`), procedural test-audio fixture generator, DNA analyzer (BPM/onsets, 12-bin chroma/scale detection, parallel HPSS harmonic/percussive separation), 7 source-DNA generators, and 11 composable DSP effects.
+- `afterglow-core`: Seeded order-independent PRNG (`BLAKE3` + `ChaCha8`), N-track native `SourceBank`, multi-voice `Genome` with shared `Arrangement` (chord progressions & `A-A'-B-A` phrase forms) and studio `VoiceRole`s, declarative `.toml` macro plugins, perceptual metrics, adaptive `TasteProfile`, and first-class Recursive Invariant Discovery domain types (`Invariant`, `AblationReport`, `DiscoveryTree`).
+- `afterglow-dsp`: Multi-format decoder (`symphonia`), 24-bit WAV export (`hound`), procedural test-audio fixture generator, DNA analyzer (BPM/onsets, 12-bin chroma/scale detection, parallel HPSS harmonic/percussive separation), 10 source-DNA generators (`MelodicMotif`, `ChordWeaver`, `BassGroove`, chord-tracking `ModalResonator`, `A-A'-B-A` `BeatSlicer`, `GranularCloud`, `SpectralStretch`, `SpectralVocoder`, `DirectVarispeed`, `SubHarmonicPulse`), 11 de-mudded DSP effects, and studio role-based frequency carving + perceptual loudness leveling.
 - `afterglow-gpu`: Cross-platform `wgpu` (Metal / Vulkan / DX12) compute shader executing batched 512-point Cooley-Tukey radix-2 STFT, spectral band energy, chroma, and ear-sanitizer screech analysis in on-chip threadgroup memory.
-- `afterglow-eval`: Hard perceptual ear sanitizers (void rejection), musicality & DNA sweet-spot scoring, hybrid CPU+GPU batch evaluator, and a 4D MAP-Elites `GravityArchive`.
-- `afterglow-fuzz`: Multi-core Rayon evolutionary engine with invariant locking (`global_locked`, `voice.locked`), musical crossover, recursive basin deepening, and JSON session persistence.
-- `afterglow-cli`: Headless, `--json`-capable CLI (`afterglow`) designed to be driven directly by AI agents or scripts.
+- `afterglow-eval`: Hard perceptual ear sanitizers (void rejection), studio-mix / melodic-motion / thematic-return scoring, perceptual corridor constraints, hybrid CPU+GPU batch evaluator, and a 4D MAP-Elites `GravityArchive` with acoustic + structural diversity curation.
+- `afterglow-fuzz`: Multi-core Rayon evolutionary engine with fine-grained invariant locking (global timing, chords, phrase form, full voice, generator core, signature effect, and perceptual vibe corridors), automated counterfactual ablation ("Why does this track work?") + cross-favorite consensus mining, branching `DiscoveryTree`, and JSON session persistence.
+- `afterglow-cli`: Headless, `--json`-capable CLI (`afterglow`) designed to be driven directly by users, AI agents, or future GUI/REST wrappers.
 
 ## Quick Start
 
 Generate a built-in 100% synthetic test fixture (no external audio assets required):
 
 ```bash
-cargo run --release -- synth-fixture --out /tmp/fixture.wav --duration 14 --seed 42
+cargo run --release -- synth-fixture --out /tmp/fixture.wav --duration 16 --seed 42
 ```
 
-Analyze source DNA:
-
-```bash
-cargo run --release -- analyze --input /tmp/fixture.wav
-```
-
-Run a parallel MAP-Elites fuzzing campaign (automatically using all CPU cores + Metal/WebGPU compute when available):
+Run a broad parallel MAP-Elites fuzzing campaign (Depth 0):
 
 ```bash
 cargo run --release -- fuzz \
   --input /tmp/fixture.wav \
   --session /tmp/afterglow_session \
-  --generations 12 \
+  --generations 14 \
   --batch-size 128 \
-  --curate 6 \
+  --curate 8 \
   --render-out /tmp/afterglow_renders
 ```
 
-Rate a favorite candidate and recursively deepen its gravity well with locked invariants:
+## Recursive Invariant Discovery Workflow
+
+1. **Rate** favorites (`afterglow rate`) to train the adaptive `TasteProfile`:
 
 ```bash
-cargo run --release -- rate --session /tmp/afterglow_session --id <CANDIDATE_ID> --score 9 --tags hypnotic,warm
-cargo run --release -- breed \
-  --input /tmp/fixture.wav \
-  --session /tmp/afterglow_session \
-  --parents <CANDIDATE_ID> \
-  --lock-global \
-  --lock-voices 0 \
-  --generations 12 \
-  --curate 6 \
-  --render-out /tmp/afterglow_renders_gen2
+cargo run --release -- rate --session /tmp/afterglow_session --id <CANDIDATE_ID> --score 9 --tags melodic,warm
 ```
 
-Deterministically reproduce any discovered recipe as a full-length 24-bit WAV:
+2. **Discover** *why* your favorite(s) work via parallel counterfactual ablation & consensus mining (optionally exporting full-rate A/B WAV comparisons with vs. without each discovered invariant):
+
+```bash
+cargo run --release -- discover \
+  --input /tmp/fixture.wav \
+  --session /tmp/afterglow_session \
+  --candidates <CANDIDATE_ID> \
+  --render-ab /tmp/afterglow_ab
+```
+
+3. **Pin** chosen structural locks (`global`, `chords`, `form`, `voice:0`, `gen:1`, `fx:0.1`) and/or perceptual vibe corridors (`corridor:melodic`, `corridor:clean_mix`, `corridor:theme_return`) into a child branch of the Discovery Tree:
+
+```bash
+cargo run --release -- pin \
+  --session /tmp/afterglow_session \
+  --branch melodic_theme \
+  --from root \
+  --candidates <CANDIDATE_ID> \
+  --invariants chords,form,gen:0,corridor:clean_mix,corridor:melodic
+```
+
+4. **Recurse** deeper inside that pinned branch (automatically inheriting all ancestor invariants!) and inspect the branching **Discovery Tree**:
+
+```bash
+cargo run --release -- recurse \
+  --input /tmp/fixture.wav \
+  --session /tmp/afterglow_session \
+  --branch melodic_theme \
+  --generations 14 \
+  --curate 6 \
+  --render-out /tmp/afterglow_depth1
+
+cargo run --release -- tree --session /tmp/afterglow_session
+```
+
+5. Deterministically **render** any discovered recipe as a full-length 24-bit WAV:
 
 ```bash
 cargo run --release -- render \
@@ -64,7 +86,7 @@ cargo run --release -- render \
   --full-track
 ```
 
-Benchmark CPU vs GPU batched evaluation throughput on your machine:
+Benchmark CPU vs. Metal/WebGPU batched evaluation throughput:
 
 ```bash
 cargo run --release -- bench --count 256
@@ -72,7 +94,7 @@ cargo run --release -- bench --count 256
 
 ## Declarative Macro Plugins (`plugins/*.toml`)
 
-Drop `.toml` files into `plugins/` to introduce new multi-voice synthesis archetypes, effect racks, and mutation priors without recompiling.
+Drop `.toml` files into `plugins/` to introduce new multi-voice synthesis archetypes, chord/phrase arrangements, effect racks, and mutation priors without recompiling.
 
 ## Determinism Guarantee
 

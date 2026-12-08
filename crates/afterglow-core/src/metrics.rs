@@ -12,6 +12,7 @@ pub enum RejectReason {
     HarshFatigue,
     DeadDynamics,
     BroadbandNoise,
+    ExcessiveMudBoom,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +54,15 @@ pub struct FeatureVector {
     pub groove_periodicity: f32,
     pub onset_density_hz: f32,
     pub macro_evolution: f32,
+    /// Low-mid 80-300 Hz mud/boom energy ratio (lower = cleaner sculpted mix).
+    #[serde(default)]
+    pub mud_ratio: f32,
+    /// Pitched melodic & chord-change trajectory movement over time (0 = static drone/noise, 1 = rich melody).
+    #[serde(default)]
+    pub melodic_motion: f32,
+    /// 4-section A-A'-B-A thematic development & return coherence (0..1).
+    #[serde(default)]
+    pub phrase_return: f32,
     pub stereo_width: f32,
     pub stereo_correlation: f32,
     pub dna_chroma_sim: f32,
@@ -72,15 +82,15 @@ impl FeatureVector {
                 .clamp(0.0, 1.0),
             self.spectral_flatness.clamp(0.0, 1.0),
             ((self.spectral_slope_db_per_oct + 10.0) / 12.0).clamp(0.0, 1.0),
-            (self.spectral_flux * 3.0).clamp(0.0, 1.0),
+            (1.0 - self.mud_ratio).clamp(0.0, 1.0),
             self.band_energies[0].clamp(0.0, 1.0),
-            self.band_energies[1].clamp(0.0, 1.0),
-            self.band_energies[3].clamp(0.0, 1.0),
+            self.band_energies[2].clamp(0.0, 1.0),
+            self.melodic_motion.clamp(0.0, 1.0),
             self.harmonic_ratio.clamp(0.0, 1.0),
             (1.0 - self.chroma_entropy).clamp(0.0, 1.0),
             self.chroma_consonance.clamp(0.0, 1.0),
             self.groove_periodicity.clamp(0.0, 1.0),
-            self.macro_evolution.clamp(0.0, 1.0),
+            self.phrase_return.clamp(0.0, 1.0),
             self.stereo_width.clamp(0.0, 1.0),
             self.dna_sweet_spot.clamp(0.0, 1.0),
         ]
@@ -94,7 +104,7 @@ pub struct GravityCoords {
     pub warmth_brightness: f32,
     /// 0 = beatless/ambient/drifting, 1 = tight/driving/polyrhythmic groove
     pub groove_pulse: f32,
-    /// 0 = hazy/textured/lo-fi, 1 = pure/harmonic/tonal clarity
+    /// 0 = hazy/textured/lo-fi, 1 = pure/melodic/tonal clarity
     pub harmonic_clarity: f32,
     /// 0 = close sibling to source, 1 = radically mutated alien cousin
     pub dna_divergence: f32,
@@ -132,7 +142,7 @@ impl GravityCoords {
         let clarity = if self.harmonic_clarity < 0.38 {
             "hazy-textured"
         } else if self.harmonic_clarity < 0.70 {
-            "lush-tonal"
+            "lush-melodic"
         } else {
             "crystalline"
         };

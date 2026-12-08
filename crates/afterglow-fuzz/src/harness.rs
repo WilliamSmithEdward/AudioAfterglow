@@ -1,6 +1,6 @@
 use crate::mutate::{crossover_genomes, mutate_genome, random_genome};
 use afterglow_core::{
-    DeterministicRng, Genome, MacroPlugin, RejectReason, SourceBank, TasteProfile,
+    DeterministicRng, Genome, Invariant, MacroPlugin, RejectReason, SourceBank, TasteProfile,
 };
 use afterglow_dsp::{engine::render_genome, DspContext, RenderMode};
 use afterglow_eval::{BatchEvaluator, GravityArchive, SourceReference};
@@ -19,6 +19,9 @@ pub struct FuzzConfig {
     pub immigrant_rate: f32,
     pub fast_tier: bool,
     pub seed_genomes: Vec<Genome>,
+    /// Active stack of structural & perceptual corridor invariants (used in Recursive Discovery).
+    #[serde(default)]
+    pub active_invariants: Vec<Invariant>,
 }
 
 impl Default for FuzzConfig {
@@ -32,6 +35,7 @@ impl Default for FuzzConfig {
             immigrant_rate: 0.12,
             fast_tier: true,
             seed_genomes: Vec::new(),
+            active_invariants: Vec::new(),
         }
     }
 }
@@ -92,15 +96,26 @@ pub fn run_campaign(
     let mut reject_counts: BTreeMap<String, u64> = BTreeMap::new();
     let mut gen_stats = Vec::with_capacity(cfg.generations as usize);
 
-    // Seed any explicit parent genomes first (for recursive invariant discovery / breeding).
-    if !cfg.seed_genomes.is_empty() {
-        let seed_bufs: Vec<_> = cfg
-            .seed_genomes
+    // Ensure all seed genomes strictly carry any active structural invariants!
+    let mut locked_seeds = cfg.seed_genomes.clone();
+    for s in &mut locked_seeds {
+        s.apply_invariants(&cfg.active_invariants);
+    }
+
+    if !locked_seeds.is_empty() {
+        let seed_bufs: Vec<_> = locked_seeds
             .par_iter()
-            .map_init(DspContext::new, |ctx, g| render_genome(g, bank, render_mode, ctx))
+            .map_init(DspContext::new, |ctx, g| {
+                render_genome(g, bank, render_mode, ctx)
+            })
             .collect();
-        let seed_evals = evaluator.evaluate_batch(&seed_bufs, &reference, taste);
-        for (g, ev) in cfg.seed_genomes.iter().cloned().zip(seed_evals.into_iter()) {
+        let seed_evals = evaluator.evaluate_batch_with_invariants(
+            &seed_bufs,
+            &reference,
+            taste,
+            &cfg.active_invariants,
+        );
+        for (g, ev) in locked_seeds.iter().cloned().zip(seed_evals.into_iter()) {
             archive.insert(g, ev);
         }
     }
@@ -116,7 +131,6 @@ pub fn run_campaign(
         let gen_num = start_gen + g_offset + 1;
         let gen_start = Instant::now();
 
-        // Step 1: Build this generation's candidate genomes deterministically.
         let mut candidates = Vec::with_capacity(cfg.batch_size);
         let mut sel_rng = DeterministicRng::from_seed(
             cfg.master_seed,
@@ -131,9 +145,9 @@ pub fn run_campaign(
                 &[gen_num as u64, c_idx as u64],
             );
 
-            let genome = if archive.cells.is_empty()
-                || (g_offset == 0 && cfg.seed_genomes.is_empty())
-                || (cfg.seed_genomes.is_empty() && cand_rng.chance(cfg.immigrant_rate))
+            let mut genome = if archive.cells.is_empty()
+                || (g_offset == 0 && locked_seeds.is_empty())
+                || (locked_seeds.is_empty() && cand_rng.chance(cfg.immigrant_rate))
             {
                 random_genome(
                     cfg.master_seed,
@@ -145,11 +159,10 @@ pub fn run_campaign(
                     taste,
                     &mut cand_rng,
                 )
-            } else if !cfg.seed_genomes.is_empty() && cand_rng.chance(0.45) {
-                // Focused recursive basin mutation around explicit parent seeds!
-                let p = &cfg.seed_genomes[cand_rng.range_usize(0, cfg.seed_genomes.len())];
-                if cfg.seed_genomes.len() >= 2 && cand_rng.chance(cfg.crossover_rate) {
-                    let p2 = &cfg.seed_genomes[cand_rng.range_usize(0, cfg.seed_genomes.len())];
+            } else if !locked_seeds.is_empty() && cand_rng.chance(0.45) {
+                let p = &locked_seeds[cand_rng.range_usize(0, locked_seeds.len())];
+                if locked_seeds.len() >= 2 && cand_rng.chance(cfg.crossover_rate) {
+                    let p2 = &locked_seeds[cand_rng.range_usize(0, locked_seeds.len())];
                     let crossed = crossover_genomes(p, p2, gen_num, c_idx as u64, &mut cand_rng);
                     mutate_genome(
                         &crossed,
@@ -201,10 +214,13 @@ pub fn run_campaign(
                 )
             };
 
+            if !cfg.active_invariants.is_empty() {
+                genome.apply_invariants(&cfg.active_invariants);
+                genome.assign_deterministic_id();
+            }
             candidates.push(genome);
         }
 
-        // Step 2: Render all candidates across all CPU cores in parallel with reusable FFT planners.
         let rendered_buffers: Vec<_> = candidates
             .par_iter()
             .map_init(DspContext::new, |ctx, g| {
@@ -212,10 +228,13 @@ pub fn run_campaign(
             })
             .collect();
 
-        // Step 3: Evaluate entire batch (Metal/WebGPU compute shader batch STFT + Rayon reduction).
-        let evals = evaluator.evaluate_batch(&rendered_buffers, &reference, taste);
+        let evals = evaluator.evaluate_batch_with_invariants(
+            &rendered_buffers,
+            &reference,
+            taste,
+            &cfg.active_invariants,
+        );
 
-        // Step 4: Deterministic sequential archive insertion.
         let mut gen_passed = 0usize;
         let mut gen_imp = 0usize;
         for (genome, eval) in candidates.into_iter().zip(evals.into_iter()) {
@@ -288,5 +307,6 @@ fn reject_label(r: RejectReason) -> &'static str {
         RejectReason::HarshFatigue => "harsh_fatigue",
         RejectReason::DeadDynamics => "dead_dynamics",
         RejectReason::BroadbandNoise => "broadband_noise",
+        RejectReason::ExcessiveMudBoom => "mud_boom",
     }
 }

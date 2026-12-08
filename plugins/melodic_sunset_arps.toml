@@ -1,0 +1,131 @@
+name = "melodic_sunset_arps"
+description = "Warm A-A'-B-A melodic motif lead over voice-led evolving source-DNA chords, tight melodic bassline, and gentle organic groove"
+spawn_weight = 2.0
+tags = ["melodic", "warm", "evolving", "clean"]
+preferred_scale = "dorian"
+tempo_mult_choices = [0.875, 1.0, 1.125]
+
+[arrangement]
+chord_progression = [0, 5, 2, 6]
+beats_per_chord = 4.0
+form = "theme_return"
+evolution_depth = 0.72
+
+[[voices]]
+name = "sunset_melody"
+role = "melody"
+source_id = 0
+stem = "harmonic"
+gain_db = 0.0
+pan = 0.04
+macro_curve = "steady"
+
+[voices.generator]
+type = "melodic_motif"
+steps = 16
+density = 0.58
+octave = 0
+motif_seed = 4096
+source_timbre_blend = 0.42
+note_decay_secs = 0.38
+tone_hz = 1950.0
+glide_ms = 14.0
+
+[[voices.chain]]
+type = "tempo_delay"
+delay_beats_l = 0.5
+delay_beats_r = 0.75
+feedback = 0.36
+damping_hz = 3800.0
+ping_pong = true
+mix = 0.28
+
+[[voices.chain]]
+type = "fdn_reverb"
+room_size = 1.15
+decay = 0.55
+damping_hz = 4800.0
+shimmer_mix = 0.08
+modulation = 0.38
+mix = 0.24
+
+[[voices]]
+name = "warm_chords"
+role = "harmony"
+source_id = 0
+stem = "harmonic"
+gain_db = -1.5
+pan = -0.14
+macro_curve = "steady"
+
+[voices.generator]
+type = "chord_weaver"
+voicing_notes = 4
+octave = 0
+source_blend = 0.45
+warmth_hz = 1550.0
+detune_cents = 7.5
+swell_ms = 110.0
+pulse_depth = 0.16
+
+[[voices.chain]]
+type = "chorus_phaser"
+rate_hz = 0.42
+depth_ms = 3.2
+feedback = 0.15
+mix = 0.34
+
+[[voices]]
+name = "melodic_bass"
+role = "bass"
+source_id = 0
+stem = "full"
+gain_db = -1.5
+pan = 0.0
+macro_curve = "steady"
+
+[voices.generator]
+type = "bass_groove"
+octave = 2
+pattern_seed = 8192
+cutoff_hz = 260.0
+decay_secs = 0.28
+melodic_walk = 0.42
+warmth = 1.25
+
+[[voices]]
+name = "soft_percussion"
+role = "rhythm"
+source_id = 0
+stem = "percussive"
+gain_db = -2.5
+pan = 0.10
+macro_curve = "steady"
+
+[voices.generator]
+type = "beat_slicer"
+steps = 16
+subdivision_beats = 0.5
+euclidean_pulses = 9
+pattern_seed = 2048
+reverse_chance = 0.06
+pitch_jitter_semitones = 0.0
+slice_fade_ms = 14.0
+stutter_chance = 0.04
+
+[[master_chain]]
+type = "tape_warmth"
+drive = 1.18
+wow_hz = 0.32
+wow_depth_ms = 0.45
+flutter_hz = 6.0
+flutter_depth_ms = 0.10
+hf_rolloff_hz = 12500.0
+asymmetry = 0.03
+
+[[master_chain]]
+type = "stereo_sculpt"
+width = 1.16
+pan = 0.0
+haas_ms = 0.0
+mono_bass_hz = 140.0

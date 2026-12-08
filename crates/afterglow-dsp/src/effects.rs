@@ -325,20 +325,26 @@ fn apply_tuned_comb(
     mix: f32,
 ) {
     let sr = buf.sample_rate as f32;
-    let delay_l = (sr / freq_hz.clamp(50.0, 1200.0)).clamp(16.0, sr * 0.05);
+    let delay_l = (sr / freq_hz.clamp(110.0, 1200.0)).clamp(16.0, sr * 0.04);
     // Slight stereo detune for lush width without phase cancellation.
-    let delay_r = (delay_l * 1.0045).min(sr * 0.05);
+    let delay_r = (delay_l * 1.0045).min(sr * 0.04);
     let cap = (delay_r.ceil() as usize + 8).max(32);
 
     let mut rl = vec![0.0f32; cap];
     let mut rr = vec![0.0f32; cap];
     let mut w = 0usize;
-    let fb = feedback.clamp(-0.78, 0.78);
-    let wet = mix.clamp(0.0, 0.75);
-    let dry = 1.0 - wet * 0.5;
-    let lp_a = 1.0 - (-TAU * damping_hz.clamp(500.0, sr * 0.42) / sr).exp();
+    let fb = feedback.clamp(-0.68, 0.68);
+    let wet = mix.clamp(0.0, 0.60);
+    let dry = 1.0 - wet * 0.45;
+    let lp_a = 1.0 - (-TAU * damping_hz.clamp(800.0, sr * 0.40) / sr).exp();
+    // Clean 195 Hz 1-pole HPF in comb feedback loop so resonances sing clearly without mud!
+    let hp_a = (-TAU * 195.0 / sr).exp();
     let mut damp_l = 0.0f32;
     let mut damp_r = 0.0f32;
+    let mut hp_prev_l = 0.0f32;
+    let mut hp_prev_r = 0.0f32;
+    let mut hp_l = 0.0f32;
+    let mut hp_r = 0.0f32;
 
     for i in 0..buf.len() {
         let xl = buf.left[i];
@@ -349,11 +355,16 @@ fn apply_tuned_comb(
         damp_l += lp_a * (yl - damp_l);
         damp_r += lp_a * (yr - damp_r);
 
-        rl[w] = (xl + damp_l * fb).tanh();
-        rr[w] = (xr + damp_r * fb).tanh();
+        hp_l = hp_a * (hp_l + damp_l - hp_prev_l);
+        hp_r = hp_a * (hp_r + damp_r - hp_prev_r);
+        hp_prev_l = damp_l;
+        hp_prev_r = damp_r;
 
-        buf.left[i] = xl * dry + damp_l * wet;
-        buf.right[i] = xr * dry + damp_r * wet;
+        rl[w] = (xl + hp_l * fb).tanh();
+        rr[w] = (xr + hp_r * fb).tanh();
+
+        buf.left[i] = xl * dry + hp_l * wet;
+        buf.right[i] = xr * dry + hp_r * wet;
         w = (w + 1) % cap;
     }
 }
@@ -375,11 +386,17 @@ fn apply_tempo_delay(
     let mut ring_l = vec![0.0f32; cap];
     let mut ring_r = vec![0.0f32; cap];
     let mut w = 0usize;
-    let fb = feedback.clamp(0.0, 0.76);
-    let wet = mix.clamp(0.0, 0.7);
-    let lp_a = 1.0 - (-TAU * damping_hz.clamp(600.0, sr * 0.42) / sr).exp();
+    let fb = feedback.clamp(0.0, 0.68);
+    let wet = mix.clamp(0.0, 0.58);
+    let lp_a = 1.0 - (-TAU * damping_hz.clamp(900.0, sr * 0.40) / sr).exp();
+    // Classic studio dub-delay 210 Hz high-pass on echoes keeps delays airy and never muddy!
+    let hp_a = (-TAU * 210.0 / sr).exp();
     let mut fl = 0.0f32;
     let mut fr = 0.0f32;
+    let mut hp_pl = 0.0f32;
+    let mut hp_pr = 0.0f32;
+    let mut hp_l = 0.0f32;
+    let mut hp_r = 0.0f32;
 
     for i in 0..buf.len() {
         let xl = buf.left[i];
@@ -391,21 +408,26 @@ fn apply_tempo_delay(
         fl += lp_a * (yl - fl);
         fr += lp_a * (yr - fr);
 
+        hp_l = hp_a * (hp_l + fl - hp_pl);
+        hp_r = hp_a * (hp_r + fr - hp_pr);
+        hp_pl = fl;
+        hp_pr = fr;
+
         if ping_pong {
-            ring_l[w] = (xl + fr * fb).tanh();
-            ring_r[w] = (xr + fl * fb).tanh();
+            ring_l[w] = (xl + hp_r * fb).tanh();
+            ring_r[w] = (xr + hp_l * fb).tanh();
         } else {
-            ring_l[w] = (xl + fl * fb).tanh();
-            ring_r[w] = (xr + fr * fb).tanh();
+            ring_l[w] = (xl + hp_l * fb).tanh();
+            ring_r[w] = (xr + hp_r * fb).tanh();
         }
 
-        buf.left[i] = xl + fl * wet;
-        buf.right[i] = xr + fr * wet;
+        buf.left[i] = xl + hp_l * wet;
+        buf.right[i] = xr + hp_r * wet;
         w = (w + 1) % cap;
     }
 }
 
-/// 4x4 Hadamard Feedback Delay Network reverb with LFO modulation & optional octave shimmer.
+/// 4x4 Hadamard Feedback Delay Network reverb with LFO modulation, 210 Hz de-mud HPF & optional shimmer.
 fn apply_fdn_reverb(
     buf: &mut StereoBuffer,
     room_size: f32,
@@ -416,25 +438,27 @@ fn apply_fdn_reverb(
     mix: f32,
 ) {
     let sr = buf.sample_rate as f32;
-    let scale = (sr / 44100.0) * room_size.clamp(0.45, 2.2);
-    // Mutually prime base tap lengths (in samples @ 44.1kHz)
+    let scale = (sr / 44100.0) * room_size.clamp(0.45, 2.0);
     let base_delays = [1187.0f32, 1559.0, 1987.0, 2411.0];
     let delays: [f32; 4] = std::array::from_fn(|k| (base_delays[k] * scale).clamp(64.0, sr * 0.25));
     let cap = (delays[3].ceil() as usize) + 64;
 
     let mut lines: [Vec<f32>; 4] = std::array::from_fn(|_| vec![0.0f32; cap]);
     let mut lp = [0.0f32; 4];
+    let mut hp_prev = [0.0f32; 4];
+    let mut hp_out = [0.0f32; 4];
     let mut w = 0usize;
 
-    let fb = decay.clamp(0.2, 0.88);
-    let wet = mix.clamp(0.0, 0.78);
-    let dry = 1.0 - wet * 0.45;
-    let lp_a = 1.0 - (-TAU * damping_hz.clamp(900.0, sr * 0.42) / sr).exp();
+    let fb = decay.clamp(0.2, 0.84);
+    let wet = mix.clamp(0.0, 0.68);
+    let dry = 1.0 - wet * 0.38;
+    let lp_a = 1.0 - (-TAU * damping_hz.clamp(1200.0, sr * 0.42) / sr).exp();
+    // Clean 220 Hz in-loop HPF eliminates boomy reverb mud buildup completely!
+    let hp_a = (-TAU * 220.0 / sr).exp();
     let mod_depth = modulation.clamp(0.0, 1.0) * 14.0 * (sr / 44100.0);
-    let shim = shimmer_mix.clamp(0.0, 0.35);
+    let shim = shimmer_mix.clamp(0.0, 0.30);
     let lfo_rates = [0.43f32, 0.61, 0.79, 0.97];
 
-    // Tiny pitch-up octave grain buffer for shimmer tail
     let shim_cap = ((sr * 0.08) as usize).max(256);
     let mut shim_ring = vec![0.0f32; shim_cap];
     let mut shim_w = 0usize;
@@ -451,10 +475,11 @@ fn apply_fdn_reverb(
                 .clamp(8.0, (cap - 4) as f32);
             let s = read_delay_linear(&lines[k], w, d);
             lp[k] += lp_a * (s - lp[k]);
-            tapped[k] = lp[k];
+            hp_out[k] = hp_a * (hp_out[k] + lp[k] - hp_prev[k]);
+            hp_prev[k] = lp[k];
+            tapped[k] = hp_out[k];
         }
 
-        // Subtle octave-up shimmer fed from reverberant sum
         let shim_sample = if shim > 0.01 {
             let avg = 0.25 * (tapped[0] + tapped[1] + tapped[2] + tapped[3]);
             shim_ring[shim_w] = avg;
@@ -462,7 +487,6 @@ fn apply_fdn_reverb(
             shim_r = (shim_r + 2.0).rem_euclid(shim_cap as f32);
             let idx = shim_r as usize;
             let idx2 = (idx + shim_cap / 2) % shim_cap;
-            // Dual-tap crossfaded octave pitch shifter
             let dist = ((shim_r - shim_w as f32).rem_euclid(shim_cap as f32)) / shim_cap as f32;
             let g1 = (PI * dist).sin();
             let g2 = (PI * ((dist + 0.5).fract())).sin();
@@ -471,7 +495,6 @@ fn apply_fdn_reverb(
             0.0
         };
 
-        // 4x4 Hadamard orthogonal mixing matrix (energy-preserving!)
         let a = tapped[0];
         let b = tapped[1];
         let c = tapped[2];
@@ -593,11 +616,11 @@ fn apply_spectral_tilt_shift(
     let bins = fft_size / 2 + 1;
     let inv_n = 1.0 / fft_size as f32;
 
-    let shift = shift_bins.clamp(-14, 14);
-    let tilt = tilt_db.clamp(-8.0, 6.0);
-    let sm = smear.clamp(0.0, 0.88);
-    let gate = gate_floor.clamp(0.0, 0.18);
-    let wet = mix.clamp(0.0, 0.85);
+    let shift = shift_bins.clamp(-4, 4);
+    let tilt = tilt_db.clamp(-6.0, 5.0);
+    let sm = smear.clamp(0.0, 0.82);
+    let gate = gate_floor.clamp(0.0, 0.14);
+    let wet = mix.clamp(0.0, 0.65);
 
     // Precompute spectral tilt gain curve anchored at 1 kHz.
     let tilt_curve: Vec<f32> = (0..bins)

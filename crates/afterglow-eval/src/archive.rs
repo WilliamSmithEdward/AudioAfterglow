@@ -129,13 +129,15 @@ impl GravityArchive {
                 }
                 let mut min_dist = f32::MAX;
                 for p in &picked {
-                    let d = coords_dist(&cand.eval.coords, &p.eval.coords);
-                    if d < min_dist {
-                        min_dist = d;
+                    let c_dist = coords_dist(&cand.eval.coords, &p.eval.coords);
+                    let g_dist = generator_jaccard_dist(&cand.genome, &p.genome);
+                    let combined = 0.65 * c_dist + 0.35 * g_dist;
+                    if combined < min_dist {
+                        min_dist = combined;
                     }
                 }
-                // Balance high fitness with strong acoustic diversity across wells!
-                let obj = cand.eval.total_fitness * 0.62 + min_dist * 0.38;
+                // Balance high fitness with strong acoustic + structural timbral diversity!
+                let obj = cand.eval.total_fitness * 0.56 + min_dist * 0.44;
                 if obj > best_obj {
                     best_obj = obj;
                     best_idx = Some(idx);
@@ -163,4 +165,16 @@ fn coords_dist(a: &afterglow_core::GravityCoords, b: &afterglow_core::GravityCoo
     let dh = a.harmonic_clarity - b.harmonic_clarity;
     let dd = a.dna_divergence - b.dna_divergence;
     (dw * dw + dg * dg + dh * dh + dd * dd).sqrt() * 0.5
+}
+
+fn generator_jaccard_dist(a: &Genome, b: &Genome) -> f32 {
+    let mut sa: Vec<&str> = a.voices.iter().map(|v| v.generator_kind_name()).collect();
+    let mut sb: Vec<&str> = b.voices.iter().map(|v| v.generator_kind_name()).collect();
+    sa.sort_unstable();
+    sa.dedup();
+    sb.sort_unstable();
+    sb.dedup();
+    let inter = sa.iter().filter(|x| sb.contains(x)).count();
+    let union = (sa.len() + sb.len() - inter).max(1);
+    1.0 - (inter as f32 / union as f32)
 }
