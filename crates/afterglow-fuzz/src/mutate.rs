@@ -3,16 +3,17 @@ use afterglow_core::{
     MacroPlugin, PhraseForm, ScaleMode, StemKind, TasteProfile, VoiceRole, VoiceSpec,
 };
 
-const TEMPO_MULTS: &[f32] = &[0.75, 0.875, 1.0, 1.0, 1.0, 1.125, 1.25];
-const TRANSPOSE_STEPS: &[f32] = &[-5.0, -3.0, -2.0, 0.0, 0.0, 0.0, 2.0, 3.0, 5.0];
+const TEMPO_MULTS: &[f32] = &[0.875, 1.0, 1.0, 1.0, 1.0, 1.0, 1.125];
+const TRANSPOSE_STEPS: &[f32] = &[-3.0, -2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 3.0, 5.0];
 const SCALE_MODES: &[ScaleMode] = &[
     ScaleMode::SourceDetected,
     ScaleMode::SourceDetected,
+    ScaleMode::SourceDetected,
     ScaleMode::Dorian,
-    ScaleMode::NaturalMinor,
-    ScaleMode::MinorPentatonic,
-    ScaleMode::Major,
+    ScaleMode::Dorian,
     ScaleMode::Lydian,
+    ScaleMode::NaturalMinor,
+    ScaleMode::Major,
 ];
 
 const CHORD_PROGRESSIONS: &[&[i8]] = &[
@@ -41,13 +42,13 @@ const PHRASE_FORMS: &[PhraseForm] = &[
 
 pub fn random_arrangement(rng: &mut DeterministicRng) -> Arrangement {
     let prog = *rng.choose(CHORD_PROGRESSIONS).unwrap_or(&CHORD_PROGRESSIONS[0]);
-    let beats_per_chord = *rng.choose(&[4.0f32, 4.0, 4.0, 4.0, 8.0]).unwrap_or(&4.0);
+    let beats_per_chord = *rng.choose(&[4.0f32, 4.0, 4.0, 4.0, 4.0, 8.0]).unwrap_or(&4.0);
     let form = *rng.choose(PHRASE_FORMS).unwrap_or(&PhraseForm::BuildReturn);
     Arrangement {
         chord_progression: prog.to_vec(),
         beats_per_chord,
         form,
-        evolution_depth: rng.range_f32(0.55, 0.88),
+        evolution_depth: rng.range_f32(0.68, 0.94),
         chords_locked: false,
         form_locked: false,
     }
@@ -128,10 +129,11 @@ pub fn random_genome(
     let scale_mode = *rng.choose(SCALE_MODES).unwrap_or(&ScaleMode::SourceDetected);
     let arrangement = random_arrangement(rng);
 
-    // Build a full, cohesive 4-to-5 voice studio ensemble:
-    // Slot 0 = Melody, Slot 1 = Harmony (voice-led chords), Slot 2 = Bass,
-    // Slot 3 = Cohesive Organic Groove, Slot 4 = Harmonic Source-DNA Atmosphere!
-    let num_voices = rng.range_usize(4, 6);
+    // Build a full, cohesive 5-voice studio song ensemble:
+    // Slot 0 = Singing 4-Bar Melody, Slot 1 = Warm Harmony (Modal Harp / Tape Rhodes Chords),
+    // Slot 2 = Kick-Locked Walking Bass, Slot 3 = Cohesive Organic Tape Drums,
+    // Slot 4 = Dreamy Source-DNA Atmosphere!
+    let num_voices = if rng.chance(0.75) { 5 } else { 4 };
     let mut voices: Vec<VoiceSpec> = Vec::with_capacity(num_voices);
     for v_idx in 0..num_voices {
         let allow_mel = !voices
@@ -330,10 +332,10 @@ fn random_generator(
             weights[9] *= 0.15;
         }
         1 => {
-            // Slot 1: Lush Parsimonious Voice-Led Harmony / Chord Bed (eliminates hollowness!)
-            weights[8] *= 4.8; // ChordWeaver
-            weights[4] *= 1.5; // ModalResonator
-            weights[3] *= 0.7; // SpectralStretch
+            // Slot 1: Dreamy Harmonic Bed (Modal Harp or Tape-Fused Rhodes Chords — never static dry pad!)
+            weights[4] *= 3.4; // ModalResonator (shimmering chord-tracking source harp)
+            weights[8] *= 2.8; // ChordWeaver (groove-locked tape Rhodes)
+            weights[3] *= 0.8; // SpectralStretch
             weights[1] *= 0.10;
             weights[9] *= 0.10;
         }
@@ -393,11 +395,12 @@ fn random_generator(
 
     match picked {
         0 => {
-            let rates = [0.5f32, 0.75, 0.8909, 1.0, 1.1225, 1.3348, 1.5];
+            // Prefer exact tempo-coherent harmonic ratios (1.0x or 0.5x) so source DNA glues to the groove!
+            let rates = [0.5f32, 1.0, 1.0, 1.0, 1.0];
             GeneratorNode::DirectVarispeed {
                 rate: *rng.choose(&rates).unwrap_or(&1.0),
-                offset_beats: rng.range_usize(0, 16) as f32 * 0.5,
-                reverse: rng.chance(0.22),
+                offset_beats: rng.range_usize(0, 8) as f32 * 4.0,
+                reverse: rng.chance(0.14),
             }
         }
         1 => {
@@ -473,11 +476,11 @@ fn random_generator(
         8 => GeneratorNode::ChordWeaver {
             voicing_notes: *rng.choose(&[3usize, 4, 4]).unwrap_or(&4),
             octave: *rng.choose(&[0i8, 0, 1]).unwrap_or(&0),
-            source_blend: rng.range_f32(0.25, 0.62),
-            warmth_hz: rng.log_range_f32(850.0, 2600.0),
-            detune_cents: rng.range_f32(3.5, 13.0),
-            swell_ms: rng.range_f32(45.0, 220.0),
-            pulse_depth: rng.range_f32(0.0, 0.32),
+            source_blend: rng.range_f32(0.40, 0.62),
+            warmth_hz: rng.log_range_f32(950.0, 2150.0),
+            detune_cents: rng.range_f32(3.5, 9.5),
+            swell_ms: rng.range_f32(45.0, 190.0),
+            pulse_depth: rng.range_f32(0.14, 0.36),
         },
         _ => GeneratorNode::BassGroove {
             octave: *rng.choose(&[1i8, 2, 2]).unwrap_or(&2),

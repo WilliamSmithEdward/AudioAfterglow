@@ -453,6 +453,8 @@ fn reduce_and_score(
     let mut hf_jumps = Vec::with_capacity(frames.len());
     let mut prev_hf = 0.0f32;
     let mut q_total_e = [0.0f64; 4];
+    let mut s8_total_e = [0.0f64; 8];
+    let mut s8_chroma = [[0.0f64; 12]; 8];
 
     let mut half1_bands = [0.0f64; 5];
     let mut half2_bands = [0.0f64; 5];
@@ -496,12 +498,14 @@ fn reduce_and_score(
 
         let sl_idx = ((fi * MEL_SLICES) / frames.len().max(1)).min(MEL_SLICES - 1);
         let q_idx = ((fi * 4) / frames.len().max(1)).min(3);
+        let s8_idx = ((fi * 8) / frames.len().max(1)).min(7);
         q_bands[q_idx][0] += st.band_sub as f64;
         q_bands[q_idx][1] += st.band_low as f64;
         q_bands[q_idx][2] += st.band_mid as f64;
         q_bands[q_idx][3] += st.band_presence as f64;
         q_bands[q_idx][4] += st.band_air as f64;
         q_total_e[q_idx] += st.sum_energy as f64;
+        s8_total_e[s8_idx] += st.sum_energy as f64;
 
         let hf_e = st.band_presence + st.band_air;
         hf_vals.push(hf_e);
@@ -517,6 +521,7 @@ fn reduce_and_score(
             chroma_acc[c] += v;
             slice_chroma[sl_idx][c] += v;
             q_chroma[q_idx][c] += v;
+            s8_chroma[s8_idx][c] += v;
         }
         screech_vals.push(st.screech_ratio_db);
 
@@ -813,25 +818,51 @@ fn reduce_and_score(
     let dynamics_score = (-((crest_db - 10.5) / 5.0).powi(2)).exp() * 0.62
         + (dynamic_spread_db / 8.5).min(1.0) * 0.38;
 
-    // 4. Ensemble fullness, chorus lift & anti-pop transient smoothness!
-    // Rewards full-band spectral richness (warm bass foundation + lush chord midrange + singing clarity +
-    // genuine Q0 -> Q2 arrangement swell) while penalizing sharp popping/grating HF transient spikes.
+    // 4. Ensemble fullness, 8-chapter song evolution arc & anti-pop transient smoothness!
+    // Rewards full-band warmth + genuine multi-chapter evolution (Intro -> Build -> Chorus Peak ->
+    // Bridge contrast -> Triumphant Final Chorus Return) while penalizing isolated popping spikes.
     let low_foundation = ((band_energies[0] + band_energies[1]) / 0.16).clamp(0.0, 1.0);
     let harmonic_body = (band_energies[2] / 0.28).clamp(0.0, 1.0);
     let singing_clarity = ((band_energies[3] + band_energies[4]) / 0.07).clamp(0.0, 1.0);
-    let q0_e = q_total_e[0].max(1e-9);
-    let q2_e = q_total_e[2].max(1e-9);
-    let q3_e = q_total_e[3].max(1e-9);
-    let chorus_energy_ratio = (q2_e / q0_e) as f32;
-    // Sweet spot: Chorus (Q2) swells ~1.10..1.75x fuller than Intro (Q0), and Return (Q3) stays rich!
-    let swell_score = (-((chorus_energy_ratio - 1.32) / 0.55).powi(2)).exp();
-    let rich_return = ((q3_e / q0_e) as f32).clamp(0.85, 1.35);
-    let return_richness = ((rich_return - 0.85) / 0.45).clamp(0.0, 1.0);
-    let fullness_score = (0.30 * low_foundation
-        + 0.30 * harmonic_body
-        + 0.14 * singing_clarity
-        + 0.16 * swell_score
-        + 0.10 * return_richness)
+
+    let dur_secs = buf.duration_secs();
+    let song_arc_score = if dur_secs >= 36.0 {
+        // 8-chapter full-song arc scoring (60s+ compositions)
+        let e_intro = s8_total_e[0].max(1e-9);
+        let e_peak = s8_total_e[4].max(s8_total_e[3]).max(1e-9);
+        let e_bridge = s8_total_e[5].max(1e-9);
+        let e_return = s8_total_e[6].max(1e-9);
+        let build_ratio = (e_peak / e_intro) as f32;
+        let build_sc = (-((build_ratio - 1.55) / 0.72).powi(2)).exp();
+        let bridge_ratio = (e_bridge / e_peak) as f32;
+        let bridge_sc = (-((bridge_ratio - 0.72) / 0.34).powi(2)).exp();
+        let return_ratio = (e_return / e_bridge) as f32;
+        let return_sc = ((return_ratio - 0.95) / 0.45).clamp(0.0, 1.0);
+
+        let mut c_v = [0.0f32; 12];
+        let mut c_f = [0.0f32; 12];
+        let sv: f64 = s8_chroma[2].iter().sum::<f64>().max(1e-9);
+        let sf: f64 = s8_chroma[6].iter().sum::<f64>().max(1e-9);
+        for c in 0..12 {
+            c_v[c] = (s8_chroma[2][c] / sv) as f32;
+            c_f[c] = (s8_chroma[6][c] / sf) as f32;
+        }
+        let recall = ((cosine_sim_12(&c_v, &c_f) - 0.60) / 0.36).clamp(0.0, 1.0);
+        (0.32 * build_sc + 0.24 * bridge_sc + 0.24 * return_sc + 0.20 * recall).clamp(0.0, 1.0)
+    } else {
+        let q0_e = q_total_e[0].max(1e-9);
+        let q2_e = q_total_e[2].max(1e-9);
+        let q3_e = q_total_e[3].max(1e-9);
+        let chorus_energy_ratio = (q2_e / q0_e) as f32;
+        let swell_score = (-((chorus_energy_ratio - 1.32) / 0.55).powi(2)).exp();
+        let rich_return = ((q3_e / q0_e) as f32).clamp(0.85, 1.35);
+        let return_richness = ((rich_return - 0.85) / 0.45).clamp(0.0, 1.0);
+        0.62 * swell_score + 0.38 * return_richness
+    };
+    let fullness_score = (0.28 * low_foundation
+        + 0.28 * harmonic_body
+        + 0.12 * singing_clarity
+        + 0.32 * song_arc_score)
         .clamp(0.0, 1.0);
 
     // Anti-pop / anti-grating transient detector: sharp isolated high-frequency impulse spikes

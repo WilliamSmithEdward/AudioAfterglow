@@ -2,14 +2,14 @@ name = "dreamy_downtempo_theme"
 description = "Call-and-response evolving melodic theme combining warm plucked motif, chord-tracking harp resonance, clean bass groove, and soft pulse"
 spawn_weight = 1.9
 tags = ["dreamy", "downtempo", "melodic", "theme"]
-preferred_scale = "natural_minor"
-tempo_mult_choices = [0.875, 1.0]
+preferred_scale = "source_detected"
+tempo_mult_choices = [1.0]
 
 [arrangement]
 chord_progression = [0, 2, 6, 3]
 beats_per_chord = 4.0
 form = "call_response"
-evolution_depth = 0.68
+evolution_depth = 0.82
 
 [[voices]]
 name = "theme_pluck"
@@ -64,7 +64,7 @@ decay_secs = 0.85
 brightness = 0.54
 strike_drive = 1.25
 detune_cents = 6.0
-dry_exciter_mix = 0.08
+dry_exciter_mix = 0.0
 
 [[voices.chain]]
 type = "fdn_reverb"

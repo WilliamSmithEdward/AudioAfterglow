@@ -38,6 +38,96 @@ impl VoiceRole {
     }
 }
 
+/// 8-chapter full-song structural arc so 60s+ renders unfold as genuine human compositions
+/// (Intro -> Theme A -> Full Groove -> Pre-Chorus Lift -> Peak Chorus -> Dreamy Bridge ->
+/// Triumphant Final Chorus -> Graceful Outro Resolution).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SongChapter {
+    Intro,
+    ThemeA,
+    GrooveVerse,
+    LiftPreChorus,
+    ChorusPeak,
+    BridgeDream,
+    FinalChorus,
+    OutroResolve,
+}
+
+impl SongChapter {
+    #[inline]
+    pub fn index(self) -> usize {
+        match self {
+            SongChapter::Intro => 0,
+            SongChapter::ThemeA => 1,
+            SongChapter::GrooveVerse => 2,
+            SongChapter::LiftPreChorus => 3,
+            SongChapter::ChorusPeak => 4,
+            SongChapter::BridgeDream => 5,
+            SongChapter::FinalChorus => 6,
+            SongChapter::OutroResolve => 7,
+        }
+    }
+
+    /// Which harmonic progression bank is active: 0 = Home (A), 1 = Chorus Lift (B), 2 = Bridge (C).
+    #[inline]
+    pub fn harmony_bank(self) -> usize {
+        match self {
+            SongChapter::LiftPreChorus | SongChapter::ChorusPeak => 1,
+            SongChapter::BridgeDream => 2,
+            _ => 0,
+        }
+    }
+}
+
+/// Unified rhythmic skeleton shared across Melody, Bass, Chords, Drums, and Source-DNA layers
+/// so every instrument locks to the exact same 4/4 grid, kick syncopation, backbeat, and human swing!
+#[derive(Debug, Clone, Copy)]
+pub struct SharedGroove {
+    pub pocket_idx: usize,
+    pub kick_steps: [bool; 16],
+    pub snare_steps: [bool; 16],
+    pub accent_steps: [bool; 16],
+    pub swing_ratio: f32,
+}
+
+impl SharedGroove {
+    pub fn from_seed(master_seed: u64) -> Self {
+        let pockets: [&[usize]; 4] = [
+            &[0, 10],       // Spacious chillwave / melodic downtempo classic
+            &[0, 6, 10],    // Warm head-nod syncopated pocket
+            &[0, 8, 10],    // Grounded hypnotic pulse
+            &[0, 3, 8, 14], // Rolling organic downtempo break
+        ];
+        let pocket_idx = ((master_seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize)
+            % pockets.len();
+        let mut kick_steps = [false; 16];
+        for &s in pockets[pocket_idx] {
+            kick_steps[s] = true;
+        }
+        let mut snare_steps = [false; 16];
+        snare_steps[4] = true;
+        snare_steps[12] = true;
+
+        let mut accent_steps = kick_steps;
+        accent_steps[0] = true;
+        accent_steps[4] = true;
+        accent_steps[8] = true;
+        accent_steps[12] = true;
+
+        // Subtle warm human swing (~6.8%..9.2% of a 16th-note step) shared identically across all voices!
+        let sw_u = ((master_seed >> 17) & 0xFF) as f32 / 255.0;
+        let swing_ratio = 0.068 + 0.024 * sw_u;
+
+        Self {
+            pocket_idx,
+            kick_steps,
+            snare_steps,
+            accent_steps,
+            swing_ratio,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PhraseForm {
@@ -53,52 +143,119 @@ pub enum PhraseForm {
 }
 
 impl PhraseForm {
-    /// Coordinated per-section amplitude multiplier for a given role across a 4-section song arc:
-    /// `0 = Intro/Hook (A)`, `1 = Groove & Bass Entry (A')`, `2 = Full-Ensemble Chorus/Climax (B)`,
-    /// `3 = Rich Thematic Return (A'')`. Keeps every section warm and musical while creating real
-    /// multi-instrument song staging (instruments entering, blooming into a lush chorus, returning home).
-    pub fn section_role_gain(&self, role: VoiceRole, section: usize, evolution_depth: f32) -> f32 {
-        let s = section % 4;
+    /// Coordinated per-chapter amplitude multiplier for a given voice role across the 8-chapter
+    /// song arc so instruments genuinely enter, build complexity, break down in the bridge,
+    /// peak in the chorus, and resolve gracefully at the outro.
+    pub fn chapter_role_gain(
+        &self,
+        role: VoiceRole,
+        chapter: SongChapter,
+        evolution_depth: f32,
+    ) -> f32 {
+        let c = chapter.index();
+        // Order: [Intro, ThemeA, GrooveVerse, LiftPreChorus, ChorusPeak, BridgeDream, FinalChorus, OutroResolve]
         let base = match (*self, role) {
-            (PhraseForm::ThemeReturn, VoiceRole::Melody) => [0.94, 1.00, 1.06, 1.02][s],
-            (PhraseForm::ThemeReturn, VoiceRole::Harmony) => [0.76, 0.94, 1.14, 1.02][s],
-            (PhraseForm::ThemeReturn, VoiceRole::Bass) => [0.68, 0.98, 1.04, 1.00][s],
-            (PhraseForm::ThemeReturn, VoiceRole::Rhythm) => [0.52, 0.96, 1.06, 0.98][s],
-            (PhraseForm::ThemeReturn, VoiceRole::Atmosphere) => [0.88, 0.86, 1.06, 0.92][s],
+            (PhraseForm::BuildReturn, VoiceRole::Melody) => {
+                [0.72, 0.94, 1.00, 1.05, 1.12, 0.86, 1.10, 0.74][c]
+            }
+            (PhraseForm::BuildReturn, VoiceRole::Harmony) => {
+                [0.80, 0.86, 0.96, 1.08, 1.18, 1.06, 1.14, 0.84][c]
+            }
+            (PhraseForm::BuildReturn, VoiceRole::Bass) => {
+                [0.10, 0.90, 0.98, 1.04, 1.08, 0.52, 1.06, 0.30][c]
+            }
+            (PhraseForm::BuildReturn, VoiceRole::Rhythm) => {
+                [0.16, 0.74, 0.96, 1.02, 1.10, 0.22, 1.08, 0.16][c]
+            }
+            (PhraseForm::BuildReturn, VoiceRole::Atmosphere) => {
+                [1.06, 0.90, 0.84, 0.96, 1.08, 1.18, 1.04, 0.94][c]
+            }
 
-            (PhraseForm::CallResponse, VoiceRole::Melody) => [1.00, 0.86, 1.06, 0.98][s],
-            (PhraseForm::CallResponse, VoiceRole::Harmony) => [0.78, 1.06, 1.12, 1.00][s],
-            (PhraseForm::CallResponse, VoiceRole::Bass) => [0.76, 0.96, 1.04, 0.98][s],
-            (PhraseForm::CallResponse, VoiceRole::Rhythm) => [0.64, 0.92, 1.06, 0.96][s],
-            (PhraseForm::CallResponse, VoiceRole::Atmosphere) => [0.82, 1.04, 0.96, 0.94][s],
+            (PhraseForm::ThemeReturn, VoiceRole::Melody) => {
+                [0.82, 0.98, 1.02, 1.04, 1.10, 0.86, 1.08, 0.76][c]
+            }
+            (PhraseForm::ThemeReturn, VoiceRole::Harmony) => {
+                [0.84, 0.90, 0.98, 1.08, 1.16, 1.06, 1.12, 0.86][c]
+            }
+            (PhraseForm::ThemeReturn, VoiceRole::Bass) => {
+                [0.24, 0.94, 1.00, 1.04, 1.08, 0.56, 1.06, 0.34][c]
+            }
+            (PhraseForm::ThemeReturn, VoiceRole::Rhythm) => {
+                [0.24, 0.80, 0.98, 1.04, 1.10, 0.24, 1.08, 0.18][c]
+            }
+            (PhraseForm::ThemeReturn, VoiceRole::Atmosphere) => {
+                [1.02, 0.88, 0.84, 0.96, 1.06, 1.18, 1.02, 0.92][c]
+            }
 
-            (PhraseForm::BuildReturn, VoiceRole::Melody) => [0.88, 0.98, 1.08, 1.00][s],
-            (PhraseForm::BuildReturn, VoiceRole::Harmony) => [0.68, 0.94, 1.16, 1.02][s],
-            (PhraseForm::BuildReturn, VoiceRole::Bass) => [0.42, 0.98, 1.06, 0.98][s],
-            (PhraseForm::BuildReturn, VoiceRole::Rhythm) => [0.28, 0.95, 1.08, 0.94][s],
-            (PhraseForm::BuildReturn, VoiceRole::Atmosphere) => [0.96, 0.88, 1.06, 0.92][s],
+            (PhraseForm::CallResponse, VoiceRole::Melody) => {
+                [0.84, 1.02, 0.90, 1.06, 1.12, 0.82, 1.08, 0.76][c]
+            }
+            (PhraseForm::CallResponse, VoiceRole::Harmony) => {
+                [0.82, 0.86, 1.06, 1.04, 1.16, 1.12, 1.12, 0.86][c]
+            }
+            (PhraseForm::CallResponse, VoiceRole::Bass) => {
+                [0.22, 0.92, 0.98, 1.04, 1.08, 0.54, 1.06, 0.32][c]
+            }
+            (PhraseForm::CallResponse, VoiceRole::Rhythm) => {
+                [0.22, 0.78, 0.96, 1.02, 1.10, 0.22, 1.06, 0.18][c]
+            }
+            (PhraseForm::CallResponse, VoiceRole::Atmosphere) => {
+                [1.00, 0.86, 1.02, 0.96, 1.04, 1.18, 1.02, 0.92][c]
+            }
 
-            (PhraseForm::ThemeVar, VoiceRole::Melody) => [0.92, 0.98, 1.08, 1.00][s],
-            (PhraseForm::ThemeVar, VoiceRole::Harmony) => [0.78, 0.96, 1.12, 1.00][s],
-            (PhraseForm::ThemeVar, VoiceRole::Bass) => [0.74, 0.98, 1.04, 0.98][s],
-            (PhraseForm::ThemeVar, VoiceRole::Rhythm) => [0.58, 0.96, 1.06, 0.96][s],
-            (PhraseForm::ThemeVar, VoiceRole::Atmosphere) => [0.86, 0.90, 1.04, 0.90][s],
+            (PhraseForm::ThemeVar, VoiceRole::Melody) => {
+                [0.78, 0.96, 1.02, 1.06, 1.12, 0.88, 1.10, 0.76][c]
+            }
+            (PhraseForm::ThemeVar, VoiceRole::Harmony) => {
+                [0.82, 0.90, 0.98, 1.08, 1.16, 1.06, 1.12, 0.84][c]
+            }
+            (PhraseForm::ThemeVar, VoiceRole::Bass) => {
+                [0.18, 0.92, 0.98, 1.04, 1.08, 0.55, 1.06, 0.32][c]
+            }
+            (PhraseForm::ThemeVar, VoiceRole::Rhythm) => {
+                [0.20, 0.78, 0.96, 1.04, 1.10, 0.24, 1.08, 0.18][c]
+            }
+            (PhraseForm::ThemeVar, VoiceRole::Atmosphere) => {
+                [1.04, 0.88, 0.86, 0.96, 1.06, 1.16, 1.02, 0.92][c]
+            }
         };
-        let d = evolution_depth.clamp(0.0, 1.0);
+        let d = evolution_depth.clamp(0.45, 1.0);
+        (1.0 + (base - 1.0) * d).clamp(0.05, 1.35)
+    }
+
+    /// Filter-openness / harmonic-lift multiplier across the 8-chapter song arc.
+    pub fn chapter_brightness(&self, chapter: SongChapter, evolution_depth: f32) -> f32 {
+        let c = chapter.index();
+        let base = match *self {
+            PhraseForm::BuildReturn => [0.74, 0.90, 1.02, 1.16, 1.32, 0.92, 1.24, 0.78][c],
+            PhraseForm::ThemeReturn => [0.80, 0.94, 1.04, 1.14, 1.28, 0.94, 1.22, 0.80][c],
+            PhraseForm::CallResponse => [0.82, 0.96, 1.08, 1.16, 1.28, 0.96, 1.22, 0.82][c],
+            PhraseForm::ThemeVar => [0.78, 0.94, 1.04, 1.16, 1.30, 0.94, 1.24, 0.80][c],
+        };
+        let d = evolution_depth.clamp(0.45, 1.0);
         1.0 + (base - 1.0) * d
     }
 
-    /// Filter-openness / harmonic-lift multiplier across the 4-section song arc.
-    pub fn section_brightness(&self, section: usize, evolution_depth: f32) -> f32 {
-        let s = section % 4;
-        let base = match *self {
-            PhraseForm::ThemeReturn => [0.86, 1.00, 1.24, 1.02][s],
-            PhraseForm::CallResponse => [0.90, 1.12, 1.20, 1.04][s],
-            PhraseForm::BuildReturn => [0.76, 0.98, 1.28, 1.02][s],
-            PhraseForm::ThemeVar => [0.84, 1.00, 1.22, 1.00][s],
+    /// Legacy 4-section helper retained for compatibility.
+    pub fn section_role_gain(&self, role: VoiceRole, section: usize, evolution_depth: f32) -> f32 {
+        let ch = match section % 4 {
+            0 => SongChapter::Intro,
+            1 => SongChapter::GrooveVerse,
+            2 => SongChapter::ChorusPeak,
+            _ => SongChapter::FinalChorus,
         };
-        let d = evolution_depth.clamp(0.0, 1.0);
-        1.0 + (base - 1.0) * d
+        self.chapter_role_gain(role, ch, evolution_depth)
+    }
+
+    /// Legacy 4-section brightness helper retained for compatibility.
+    pub fn section_brightness(&self, section: usize, evolution_depth: f32) -> f32 {
+        let ch = match section % 4 {
+            0 => SongChapter::Intro,
+            1 => SongChapter::GrooveVerse,
+            2 => SongChapter::ChorusPeak,
+            _ => SongChapter::FinalChorus,
+        };
+        self.chapter_brightness(ch, evolution_depth)
     }
 
     /// Which thematic variant to play in section `s` (0 = Home A, 1 = Varied A', 2 = Contrast/Chorus B).
@@ -147,7 +304,7 @@ impl Default for Arrangement {
 }
 
 impl Arrangement {
-    /// Active scale-degree chord root for the given bar/chord step.
+    /// Active scale-degree chord root for the given bar/chord step in Section A (home progression).
     pub fn chord_degree_at(&self, step: usize) -> i8 {
         if self.chord_progression.is_empty() {
             0
@@ -156,9 +313,132 @@ impl Arrangement {
         }
     }
 
+    /// How many 4-beat bars each chord holds (1 bar = 4 beats, 2 bars = 8 beats).
+    /// Strictly decouples harmonic rhythm from the universal 4/4 beat/drum grid!
+    #[inline]
+    pub fn bars_per_chord(&self) -> usize {
+        if self.beats_per_chord >= 6.0 {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// Map any 4-beat `bar_idx` within a track of `total_bars` to its musical `SongChapter`.
+    /// On 60s+ renders (>= 16 bars), unfolds the full 8-chapter song journey; on medium/short
+    /// snips, maps gracefully to condensed 6- or 4-chapter arcs on clean bar boundaries.
+    pub fn chapter_at(&self, bar_idx: usize, total_bars: usize) -> SongChapter {
+        let tb = total_bars.max(1);
+        let frac = (bar_idx as f32) / (tb as f32);
+        if tb >= 16 {
+            if frac < 0.13 {
+                SongChapter::Intro
+            } else if frac < 0.26 {
+                SongChapter::ThemeA
+            } else if frac < 0.39 {
+                SongChapter::GrooveVerse
+            } else if frac < 0.51 {
+                SongChapter::LiftPreChorus
+            } else if frac < 0.67 {
+                SongChapter::ChorusPeak
+            } else if frac < 0.79 {
+                SongChapter::BridgeDream
+            } else if frac < 0.91 {
+                SongChapter::FinalChorus
+            } else {
+                SongChapter::OutroResolve
+            }
+        } else if tb >= 10 {
+            if frac < 0.17 {
+                SongChapter::Intro
+            } else if frac < 0.34 {
+                SongChapter::ThemeA
+            } else if frac < 0.52 {
+                SongChapter::GrooveVerse
+            } else if frac < 0.72 {
+                SongChapter::ChorusPeak
+            } else if frac < 0.86 {
+                SongChapter::BridgeDream
+            } else {
+                SongChapter::FinalChorus
+            }
+        } else if frac < 0.25 {
+            SongChapter::Intro
+        } else if frac < 0.50 {
+            SongChapter::GrooveVerse
+        } else if frac < 0.75 {
+            SongChapter::ChorusPeak
+        } else {
+            SongChapter::FinalChorus
+        }
+    }
+
+    /// True on the final bar before entering a higher-energy chapter (`ThemeA`, `GrooveVerse`,
+    /// `ChorusPeak`, `FinalChorus`), cueing organic drum turnaround fills and filter swells.
+    pub fn is_chapter_transition_bar(&self, bar_idx: usize, total_bars: usize) -> bool {
+        if bar_idx + 1 >= total_bars {
+            return false;
+        }
+        let cur = self.chapter_at(bar_idx, total_bars);
+        let nxt = self.chapter_at(bar_idx + 1, total_bars);
+        cur != nxt
+            && matches!(
+                nxt,
+                SongChapter::ThemeA
+                    | SongChapter::GrooveVerse
+                    | SongChapter::ChorusPeak
+                    | SongChapter::FinalChorus
+            )
+    }
+
+    /// True on the final bar right before a softer drop (`BridgeDream`, `OutroResolve`).
+    pub fn is_chapter_release_bar(&self, bar_idx: usize, total_bars: usize) -> bool {
+        if bar_idx + 1 >= total_bars {
+            return false;
+        }
+        let cur = self.chapter_at(bar_idx, total_bars);
+        let nxt = self.chapter_at(bar_idx + 1, total_bars);
+        cur != nxt && matches!(nxt, SongChapter::BridgeDream | SongChapter::OutroResolve)
+    }
+
+    /// Derive a 4-chord progression for harmonic bank `0 = Home (A)`, `1 = Chorus Lift (B)`,
+    /// or `2 = Suspended Bridge (C)` so long songs develop real multi-section harmony!
+    pub fn progression_for_bank(&self, bank: usize) -> Vec<i8> {
+        let base: Vec<i8> = if self.chord_progression.is_empty() {
+            vec![0, 5, 2, 6]
+        } else {
+            self.chord_progression.clone()
+        };
+        let n = base.len();
+        match bank {
+            0 => base,
+            1 => {
+                // Chorus Lift (B): opens on subdominant IV/iv (degree 3) -> relative -> tonic touch -> cadence
+                let d1 = if base[1 % n] != 3 { base[1 % n] } else { 5 };
+                let d3 = if base[n - 1] != 0 { base[n - 1] } else { 4 };
+                vec![3, d1, 0, d3]
+            }
+            _ => {
+                // Dreamy Bridge (C): deceptive/suspended lift (VI -> IV -> ii -> V) pulling home!
+                let d0 = if base[1 % n] != 0 { base[1 % n] } else { 5 };
+                vec![d0, 3, 1, 4]
+            }
+        }
+    }
+
+    /// Active chord degree for a given 4-beat `bar_idx` inside a track of `total_bars`.
+    pub fn chord_degree_for_bar(&self, bar_idx: usize, total_bars: usize) -> i8 {
+        let chapter = self.chapter_at(bar_idx, total_bars);
+        if chapter == SongChapter::OutroResolve && bar_idx + 1 >= total_bars {
+            return 0; // Settle cleanly home on tonic in the final resolving bar!
+        }
+        let bank = chapter.harmony_bank();
+        let prog = self.progression_for_bank(bank);
+        let chord_step = bar_idx / self.bars_per_chord();
+        prog[chord_step % prog.len()]
+    }
+
     /// Number of chord bars spanned by one macro song section (`A`, `A'`, `B`, `A''`).
-    /// When the render is long enough (>= 6 bars at 4 beats/chord), each section spans 2 bars
-    /// for a genuine 8-bar multi-section song journey!
     pub fn bars_per_macro_section(&self, total_bars: usize) -> usize {
         if self.beats_per_chord < 6.0 && total_bars >= 6 {
             2

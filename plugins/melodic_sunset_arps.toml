@@ -3,13 +3,13 @@ description = "Warm A-A'-B-A melodic motif lead over voice-led evolving source-D
 spawn_weight = 2.0
 tags = ["melodic", "warm", "evolving", "clean"]
 preferred_scale = "dorian"
-tempo_mult_choices = [0.875, 1.0, 1.125]
+tempo_mult_choices = [1.0]
 
 [arrangement]
 chord_progression = [0, 5, 2, 6]
 beats_per_chord = 4.0
 form = "theme_return"
-evolution_depth = 0.72
+evolution_depth = 0.82
 
 [[voices]]
 name = "sunset_melody"

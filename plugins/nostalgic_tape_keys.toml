@@ -3,13 +3,13 @@ description = "Lush electric-piano-like evolving chord progression with singing 
 spawn_weight = 2.0
 tags = ["nostalgic", "melodic", "keys", "warm", "clean"]
 preferred_scale = "source_detected"
-tempo_mult_choices = [0.75, 0.875, 1.0]
+tempo_mult_choices = [1.0]
 
 [arrangement]
 chord_progression = [0, 3, 5, 4]
 beats_per_chord = 4.0
 form = "build_return"
-evolution_depth = 0.70
+evolution_depth = 0.84
 
 [[voices]]
 name = "lush_keys"

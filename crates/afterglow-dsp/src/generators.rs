@@ -1,7 +1,7 @@
 use crate::synth_fixture::midi_to_hz;
 use afterglow_core::{
-    Arrangement, DeterministicRng, GeneratorNode, PhraseForm, ScaleMode, SourceBank, SourceStems,
-    SourceTrack, StemKind, StereoBuffer,
+    Arrangement, DeterministicRng, GeneratorNode, ScaleMode, SharedGroove, SongChapter, SourceBank,
+    SourceStems, SourceTrack, StemKind, StereoBuffer,
 };
 use rustfft::{num_complex::Complex, FftPlanner};
 use std::f32::consts::{PI, TAU};
@@ -54,6 +54,7 @@ pub fn render_generator<'a>(
     global_transpose_st: f32,
     scale_mode: ScaleMode,
     arrangement: &Arrangement,
+    groove: &SharedGroove,
     rng: &mut DeterministicRng,
     planner: &mut FftPlanner<f32>,
 ) -> StereoBuffer {
@@ -75,9 +76,11 @@ pub fn render_generator<'a>(
             reverse,
         } => render_varispeed(
             src,
+            arrangement,
             target_frames,
             sample_rate,
-            (rate * global_pitch_ratio).clamp(0.35, 2.2),
+            beat_samples,
+            (rate * global_pitch_ratio).clamp(0.45, 2.0),
             offset_beats * beat_samples,
             reverse,
         ),
@@ -95,6 +98,7 @@ pub fn render_generator<'a>(
             src,
             track,
             arrangement,
+            groove,
             target_frames,
             sample_rate,
             beat_samples,
@@ -192,9 +196,11 @@ pub fn render_generator<'a>(
             let carrier_raw = pick_stem(c_stems, carrier_stem);
             let carrier = render_varispeed(
                 carrier_raw,
+                arrangement,
                 target_frames,
                 sample_rate,
-                (carrier_rate * global_pitch_ratio).clamp(0.35, 2.2),
+                beat_samples,
+                (carrier_rate * global_pitch_ratio).clamp(0.45, 2.0),
                 carrier_offset_beats * beat_samples,
                 false,
             );
@@ -248,6 +254,7 @@ pub fn render_generator<'a>(
             track,
             scale_mode,
             arrangement,
+            groove,
             target_frames,
             sample_rate,
             beat_samples,
@@ -276,6 +283,7 @@ pub fn render_generator<'a>(
             track,
             scale_mode,
             arrangement,
+            groove,
             target_frames,
             sample_rate,
             beat_samples,
@@ -302,6 +310,7 @@ pub fn render_generator<'a>(
             track,
             scale_mode,
             arrangement,
+            groove,
             target_frames,
             sample_rate,
             beat_samples,
@@ -398,23 +407,27 @@ fn sample_wavetable(table: &[f32; 512], phase01: f32) -> f32 {
 }
 
 /// Solve classical parsimonious voice leading + Plomp-Levelt Low-Interval-Limit voicing
-/// for a chord progression: retains common tones, minimizes total semitone motion, avoids
+/// for a chord progression slice: retains common tones, minimizes total semitone motion, avoids
 /// muddy close intervals below A3 (MIDI 57), and discourages outer-voice parallel 5ths/8ves.
-fn voice_lead_chord_progression(
-    arrangement: &Arrangement,
+fn voice_lead_progression_slice(
+    prog: &[i8],
     rel_scale: &[u8],
     n_tones: usize,
     base_midi: i32,
     global_transpose_st: f32,
 ) -> Vec<[f32; 4]> {
-    let prog_len = arrangement.chord_progression.len().max(1);
+    let prog_len = prog.len().max(1);
     let tones = n_tones.clamp(3, 4);
     let mut voiced_midi = vec![[60.0f32; 4]; prog_len];
 
     // Helper: generate all candidate MIDI pitches within [52..78] matching a chord's pitch classes.
     let chord_pitches = |step: usize| -> Vec<i32> {
-        let root_deg = arrangement.chord_degree_at(step) as i32;
-        // Use warm add9 color on contrast section (step % 4 == 2) when 4 tones are active!
+        let root_deg = if prog.is_empty() {
+            0
+        } else {
+            prog[step % prog.len()] as i32
+        };
+        // Use warm add9 color on contrast step (step % 4 == 2) when 4 tones are active!
         let offsets: [i32; 4] = if tones == 4 && step % 4 == 2 {
             [0, 2, 4, 8] // root, 3rd, 5th, 9th
         } else {
@@ -566,9 +579,11 @@ fn voice_lead_chord_progression(
         .collect()
 }
 
-/// Evolving A (Antecedent) - A' (Consequent) - B (Contrast) - A (Return) melodic lead / keys
-/// using classical arch contour, Meyer/Huron gap-fill, GTTM metric hierarchy, human swing,
-/// delayed vibrato, and warm electromechanical tine/felt attack physics from source harmonic DNA.
+/// True 4-bar composed, groove-locked evolving song melody & counter-melody engine.
+/// Locks strictly to the universal 4/4 bar grid and `SharedGroove` accents/swing, unfolds
+/// 64-step (4-bar) Antecedent-Consequent themes (Theme A, evolved A', Chorus B, Bridge C),
+/// and blossoms with zero-click 6-voice polyphonic Rhodes/felt-keys & chorus harmony across
+/// all 8 `SongChapter`s.
 #[allow(clippy::too_many_arguments)]
 fn render_melodic_motif(
     harm_src: &StereoBuffer,
@@ -576,6 +591,7 @@ fn render_melodic_motif(
     track: &SourceTrack,
     scale_mode: ScaleMode,
     arrangement: &Arrangement,
+    groove: &SharedGroove,
     target_frames: usize,
     sample_rate: u32,
     beat_samples: f32,
@@ -593,23 +609,28 @@ fn render_melodic_motif(
     let sr = sample_rate as f32;
     let rel_scale = scale_mode.relative_intervals(&track.meta.dominant_scale, track.meta.key_root);
     let scale_len = rel_scale.len().max(1) as i32;
-    let steps_per_bar = if steps >= 12 { 16usize } else { 8usize };
-    let beats_per_bar = arrangement.beats_per_chord.clamp(2.0, 8.0);
-    let bar_frames = ((beat_samples * beats_per_bar).round() as usize).max(1024);
+
+    // Universal 4/4 bar grid (16 sixteenth-steps per 4-beat bar) locked 1:1 with Bass, Chords & Drums!
+    let steps_per_bar = 16usize;
+    let bar_frames = ((beat_samples * 4.0).round() as usize).max(1024);
     let step_frames = (bar_frames / steps_per_bar).max(128);
-    // Subtle human swing offset on odd steps (~7.5% of step duration, clamped to <= 12 ms)
-    let swing_frames = ((step_frames as f32 * 0.075).min(0.012 * sr).round() as usize)
+    let swing_frames = ((step_frames as f32 * groove.swing_ratio)
+        .min(0.012 * sr)
+        .round() as usize)
         .min(step_frames / 4);
+    let total_bars = (target_frames / bar_frames).max(1);
 
     let wt = build_source_dna_wavetable(harm_src, sample_rate, planner, 1.85);
-    let mut mrng = DeterministicRng::from_seed(motif_seed, "melodic_motif", &[steps_per_bar as u64]);
+    let mut mrng = DeterministicRng::from_seed(motif_seed, "song_melody_4bar", &[steps as u64]);
 
-    // Extract rhythmic accent contour from source audio DNA so phrasing relates to the source track!
-    let mut step_energy = vec![0.0f32; steps_per_bar];
+    // Extract source rhythmic contour across 16 steps so phrasing echoes the source track's pulse.
+    let mut step_energy = [0.0f32; 16];
     let mut max_se = 1e-5f32;
-    for s in 0..steps_per_bar {
-        let lo = (s * env_src.len()) / steps_per_bar;
-        let hi = (((s + 1) * env_src.len()) / steps_per_bar).max(lo + 1).min(env_src.len());
+    for s in 0..16 {
+        let lo = (s * env_src.len()) / 16;
+        let hi = (((s + 1) * env_src.len()) / 16)
+            .max(lo + 1)
+            .min(env_src.len());
         let mut acc = 0.0f32;
         for i in lo..hi {
             acc += 0.5 * (env_src.left[i].abs() + env_src.right[i].abs());
@@ -620,140 +641,205 @@ fn render_melodic_motif(
         }
     }
 
-    // === Phrase A (Antecedent / Question): Arch contour + Gap-Fill + Metric Hierarchy + Breathing Rests ===
-    let dens = density.clamp(0.32, 0.78);
-    let mut motif_a: Vec<Option<(i32, f32)>> = vec![None; steps_per_bar];
-    let chord_tones = [0i32, 2, 4, 7];
-    let mut cur_deg = *mrng.choose(&[0i32, 2, 4]).unwrap_or(&0);
-    let mut last_delta = 0i32;
-    let climax_step = (steps_per_bar * 5) / 8; // Emotional peak ~62% through phrase
-    let cadence_step = steps_per_bar.saturating_sub(2); // Open cadence leaves final step to breathe!
-
-    for s in 0..steps_per_bar {
-        // Leave last step airy as natural phrase breathing space (negative space!)
-        if s == steps_per_bar - 1 && mrng.chance(0.78) {
+    // Build a cohesive 1-bar rhythmic motif skeleton strongly locked to SharedGroove accents/kicks
+    // so melody and percussion interlock organically instead of clashing!
+    let prefer_eighths = steps < 12;
+    let dens = density.clamp(0.32, 0.72);
+    let mut hook_rhythm = [false; 16];
+    hook_rhythm[0] = true; // Anchored downbeat
+    for s in 1..15 {
+        if prefer_eighths && s % 2 == 1 {
             continue;
         }
-        let is_downbeat = s == 0;
-        let is_strong = s == 0 || s == steps_per_bar / 2 || (steps_per_bar == 16 && s % 4 == 0);
-        let dna_boost = (step_energy[s] / max_se) * 0.24;
-        let prob = if is_downbeat {
-            0.96
-        } else if s == cadence_step {
-            0.88
-        } else if is_strong {
-            (dens + 0.14 + dna_boost).min(0.88)
+        let is_beat = s % 4 == 0;
+        let is_kick = groove.kick_steps[s];
+        let is_eighth = s % 2 == 0;
+        let dna_b = (step_energy[s] / max_se) * 0.16;
+        let p = if is_beat {
+            (dens * 0.85 + 0.16 + dna_b).min(0.86)
+        } else if is_kick {
+            (dens * 0.75 + 0.14 + dna_b).min(0.80)
+        } else if is_eighth {
+            (dens * 0.48 + dna_b).min(0.62)
         } else {
-            (dens * 0.64 + dna_boost).min(0.76)
+            (dens * 0.22 + dna_b * 0.5).min(0.34)
         };
+        if mrng.chance(p) {
+            hook_rhythm[s] = true;
+        }
+    }
+    if hook_rhythm.iter().filter(|&&b| b).count() < 4 {
+        hook_rhythm[4] = true;
+        hook_rhythm[8] = true;
+        hook_rhythm[10] = true;
+    }
 
-        if mrng.chance(prob) {
-            let prev_deg = cur_deg;
-            if is_downbeat {
-                cur_deg = *mrng.choose(&[0i32, 2, 4]).unwrap_or(&0);
-            } else if s == cadence_step {
-                // Antecedent ends on an OPEN Half-Cadence (dominant 5th = 4, supertonic = 1, or leading = 6)
-                // creating musical tension ("question") awaiting Phrase A's answer!
-                let hc_target = *mrng.choose(&[4i32, 4, 1, scale_len - 1]).unwrap_or(&4);
-                cur_deg = hc_target.clamp(0, scale_len + 1);
-            } else if last_delta.abs() >= 3 {
-                // Meyer / Huron Gap-Fill Principle: after a wide leap (>= 3 scale degrees),
-                // step back in the OPPOSITE direction to fill the melodic gap!
-                let recover = -last_delta.signum() * *mrng.choose(&[1i32, 1, 2]).unwrap_or(&1);
-                cur_deg = (cur_deg + recover).clamp(-1, scale_len + 2);
-            } else if is_strong {
-                // GTTM Metric Hierarchy: gravitate toward stable chord tones following gentle arch contour
-                let arch_bias = if s <= climax_step { 1 } else { -1 };
-                let target = if s == climax_step {
-                    *mrng.choose(&[4i32, 5, 7]).unwrap_or(&4)
-                } else {
-                    *mrng.choose(&chord_tones).unwrap_or(&2)
-                };
-                let step_move = (target - cur_deg).clamp(-3, 3);
-                cur_deg = (cur_deg + if step_move == 0 { arch_bias } else { step_move })
-                    .clamp(-1, scale_len + 2);
-            } else {
-                // Passing tone / neighbor tone / occasional expressive leap on weak beats
-                let arch_dir = if s < climax_step { 1i32 } else { -1i32 };
-                let delta = if mrng.chance(0.16) {
-                    arch_dir * 3 // expressive leap (will trigger Gap-Fill recovery on next note!)
-                } else if mrng.chance(0.58) {
-                    arch_dir * *mrng.choose(&[1i32, 1, 2]).unwrap_or(&1)
-                } else {
-                    *mrng.choose(&[-1i32, 0, 1]).unwrap_or(&0)
-                };
-                cur_deg = (cur_deg + delta).clamp(-1, scale_len + 2);
+    // === Compose TRUE 4-bar (64-step) Theme A (Hook -> Antecedent -> Lyrical Lift -> Resolution) ===
+    let mut theme_a: [Option<(i32, f32)>; 64] = [None; 64];
+    let chord_tones = [0i32, 2, 4, 7];
+    let mut cur_deg = *mrng.choose(&[0i32, 2, 4]).unwrap_or(&2);
+    let mut last_delta = 0i32;
+
+    for bar in 0..4usize {
+        let bar_climax = if bar == 2 { 8 } else { 10 };
+        let bar_cadence = if bar == 1 || bar == 3 { 12 } else { 14 };
+        for s in 0..16usize {
+            let idx = bar * 16 + s;
+            // Natural breathing space at the end of Bars 1 and 3 (end of 2-bar & 4-bar phrases!)
+            if (bar == 1 || bar == 3) && s >= 13 {
+                continue;
             }
-            last_delta = cur_deg - prev_deg;
-
-            // Metric hierarchy velocity: downbeat strongest, strong beats warm, weak beats delicate
-            let vel = if is_downbeat {
-                mrng.range_f32(0.88, 1.0)
-            } else if is_strong || s == climax_step {
-                mrng.range_f32(0.76, 0.92)
+            if s == 15 && mrng.chance(0.82) {
+                continue;
+            }
+            let hit = if s == 0 {
+                true
+            } else if s == bar_cadence && (bar == 1 || bar == 3) {
+                true
+            } else if bar == 0 {
+                hook_rhythm[s]
+            } else if bar == 1 {
+                hook_rhythm[s] && (s < 12) && (s % 2 == 0 || mrng.chance(0.55))
+            } else if bar == 2 {
+                hook_rhythm[s] || (s == 8 && mrng.chance(0.75))
             } else {
-                mrng.range_f32(0.52, 0.74)
+                hook_rhythm[s] && s <= 12
             };
-            motif_a[s] = Some((cur_deg, vel));
+
+            if hit {
+                let prev_deg = cur_deg;
+                if bar == 0 && s == 0 {
+                    cur_deg = *mrng.choose(&[0i32, 2, 4]).unwrap_or(&2);
+                } else if bar == 1 && s == bar_cadence {
+                    // Open half-cadence (5th or 2nd) posing the musical question
+                    cur_deg = *mrng.choose(&[4i32, 4, 1]).unwrap_or(&4);
+                } else if bar == 3 && s == bar_cadence {
+                    // Warm closed cadence resolving home to tonic (0) or singing 3rd (2)
+                    cur_deg = *mrng.choose(&[0i32, 0, 2]).unwrap_or(&0);
+                } else if last_delta.abs() >= 3 {
+                    // Meyer/Huron Gap-Fill recovery after expressive leap
+                    let rec = -last_delta.signum() * *mrng.choose(&[1i32, 1, 2]).unwrap_or(&1);
+                    cur_deg = (cur_deg + rec).clamp(-1, scale_len + 2);
+                } else if s % 4 == 0 || groove.kick_steps[s] {
+                    // Strong metric/groove points gravitate to consonant chord tones along the 4-bar arch!
+                    let lift_bias = if bar == 2 { 2 } else if bar == 3 { -1 } else { 0 };
+                    let target = if bar == 2 && s == bar_climax {
+                        *mrng.choose(&[4i32, 5, 7]).unwrap_or(&5)
+                    } else {
+                        *mrng.choose(&chord_tones).unwrap_or(&2) + lift_bias
+                    };
+                    let step_mv = (target - cur_deg).clamp(-3, 3);
+                    cur_deg = (cur_deg + step_mv).clamp(-1, scale_len + 2);
+                } else {
+                    // Gentle stepwise melodic passing/neighbor motion
+                    let arch_dir = if bar < 2 || (bar == 2 && s < bar_climax) {
+                        1i32
+                    } else {
+                        -1i32
+                    };
+                    let delta = if mrng.chance(0.14) {
+                        arch_dir * 3
+                    } else if mrng.chance(0.62) {
+                        arch_dir * *mrng.choose(&[1i32, 1, 2]).unwrap_or(&1)
+                    } else {
+                        *mrng.choose(&[-1i32, 0, 1]).unwrap_or(&0)
+                    };
+                    cur_deg = (cur_deg + delta).clamp(-1, scale_len + 2);
+                }
+                last_delta = cur_deg - prev_deg;
+
+                let vel = if s == 0 {
+                    mrng.range_f32(0.86, 0.98)
+                } else if s % 4 == 0 || groove.kick_steps[s] {
+                    mrng.range_f32(0.74, 0.90)
+                } else {
+                    mrng.range_f32(0.52, 0.72)
+                };
+                theme_a[idx] = Some((cur_deg, vel));
+            }
         }
     }
 
-    // === Phrase A' (Consequent / Answer): keeps first ~55% of A verbatim, resolves to Authentic Cadence! ===
-    let mut motif_ap = motif_a.clone();
-    let tail_start = (steps_per_bar * 9) / 16;
-    let resolve_target = *mrng.choose(&[0i32, 0, 2]).unwrap_or(&0); // Tonic (Do) or warm 3rd (Mi)
-    let mut prev_tail = motif_ap[..tail_start]
-        .iter()
-        .rev()
-        .find_map(|o| o.map(|(d, _)| d))
-        .unwrap_or(2);
-    for s in tail_start..steps_per_bar {
-        if s == cadence_step {
-            // Closed Authentic Cadence answering Phrase A's question!
-            motif_ap[s] = Some((resolve_target, 0.90));
-            prev_tail = resolve_target;
-        } else if s == steps_per_bar - 1 {
-            // Let the resolved tonic ring cleanly into breathing space
-            motif_ap[s] = None;
-        } else if let Some((_, vel)) = motif_ap[s] {
-            // Stepwise descent/approach guiding smoothly into the authentic cadence tone
-            let dir = (resolve_target - prev_tail).signum();
-            let stepped = (prev_tail + dir).clamp(-1, scale_len + 2);
-            motif_ap[s] = Some((stepped, (vel * 0.96).clamp(0.55, 0.92)));
-            prev_tail = stepped;
+    // === Theme A' (64-step Evolved Verse): preserves hook identity + tasteful melodic ornaments ===
+    let mut theme_ap = theme_a;
+    for bar in 0..4usize {
+        for s in 0..16usize {
+            let idx = bar * 16 + s;
+            if theme_ap[idx].is_none()
+                && s % 2 == 0
+                && s < 14
+                && (groove.kick_steps[s] || s == 6 || s == 14)
+                && mrng.chance(0.28)
+            {
+                let ref_deg = theme_a[idx.saturating_sub(2)]
+                    .or(theme_a[(idx + 2).min(63)])
+                    .map(|(d, _)| d)
+                    .unwrap_or(2);
+                let step = *mrng.choose(&[-1i32, 1, 2]).unwrap_or(&1);
+                theme_ap[idx] = Some(((ref_deg + step).clamp(-1, scale_len + 2), 0.66));
+            } else if bar == 2 && s == 8 {
+                if let Some((d, v)) = theme_ap[idx] {
+                    theme_ap[idx] = Some(((d + 1).clamp(0, scale_len + 3), (v * 1.04).min(0.98)));
+                }
+            }
         }
     }
 
-    // === Phrase B (Development / Climax): elevated lyrical contour + leading suspension back home ===
-    let mut motif_b: Vec<Option<(i32, f32)>> = vec![None; steps_per_bar];
-    for s in 0..steps_per_bar {
-        if s == cadence_step {
-            // Tendency tone (leading/subtonic or dominant) pulling smoothly back to returning Phrase A!
-            motif_b[s] = Some((*mrng.choose(&[scale_len - 1, 4]).unwrap_or(&4), 0.82));
-        } else if s == steps_per_bar - 1 {
-            motif_b[s] = None;
-        } else if let Some((deg, vel)) = motif_a[s] {
-            if s % 2 == 0 || mrng.chance(0.68) {
-                let lifted = (deg + 2).clamp(0, scale_len + 3);
-                motif_b[s] = Some((lifted, (vel * 1.03).min(0.98)));
+    // === Chorus Theme B (64-step Soaring Emotional Peak): lifted contour + singing long tones ===
+    let mut theme_b: [Option<(i32, f32)>; 64] = [None; 64];
+    for bar in 0..4usize {
+        for s in 0..16usize {
+            let idx = bar * 16 + s;
+            if bar == 3 && s == 12 {
+                theme_b[idx] = Some((*mrng.choose(&[4i32, scale_len - 1]).unwrap_or(&4), 0.88));
+            } else if bar == 3 && s > 12 {
+                theme_b[idx] = None;
+            } else if let Some((deg, vel)) = theme_a[idx] {
+                if s % 2 == 0 || groove.kick_steps[s] {
+                    let lift = if bar == 1 || bar == 2 { 3 } else { 2 };
+                    theme_b[idx] = Some(((deg + lift).clamp(0, scale_len + 3), (vel * 1.04).min(0.98)));
+                }
+            }
+        }
+    }
+
+    // === Bridge Theme C (64-step Spacious Dreamy Breakdown Solo): breathing half-time lyricism ===
+    let mut theme_c: [Option<(i32, f32)>; 64] = [None; 64];
+    for bar in 0..4usize {
+        for &s in &[0usize, 6, 8, 12] {
+            let idx = bar * 16 + s;
+            if s == 0
+                || (s == 8 && mrng.chance(0.72))
+                || (s == 6 && mrng.chance(0.35))
+                || (bar == 3 && s == 12)
+            {
+                let base_d = theme_a[bar * 16].map(|(d, _)| d).unwrap_or(2);
+                let off = match (bar, s) {
+                    (0, 0) => 2,
+                    (1, 0) => 4,
+                    (2, 0) => 5,
+                    (3, 12) => 4, // Dominant pickup back into Final Chorus!
+                    _ => *mrng.choose(&[0i32, 2, 4]).unwrap_or(&2),
+                };
+                let vel = if s == 0 { 0.82 } else { 0.68 };
+                theme_c[idx] = Some(((base_d + off).clamp(0, scale_len + 3), vel));
             }
         }
     }
 
     let base_midi = (octave.clamp(-1, 1) as i32 + 5) * 12 + (track.meta.key_root as i32); // ~MIDI 48..84
     let micro_glide = (-1.0 / (glide_ms.clamp(1.5, 14.0) * 0.001 * sr)).exp();
-    let atk_secs = 0.013f32; // Smooth 13 ms cosine attack -> mathematically zero digital clicks/pops!
-    let decay_coeff = (-1.0 / (note_decay_secs.clamp(0.24, 0.82) * sr)).exp();
-    let release_coeff = (-1.0 / (0.19 * sr)).exp(); // Silky piano/Rhodes overlapping release tail!
+    let atk_secs = 0.013f32; // Smooth 13 ms cosine attack -> mathematically zero clicks/pops!
+    let decay_coeff = (-1.0 / (note_decay_secs.clamp(0.28, 0.88) * sr)).exp();
+    let release_coeff = (-1.0 / (0.21 * sr)).exp(); // Silky piano/Rhodes overlapping release tail!
     let base_tone = tone_hz.clamp(680.0, 2350.0);
     let timbre_blend = source_timbre_blend.clamp(0.28, 0.65);
 
     let mut left = vec![0.0f32; target_frames];
     let mut right = vec![0.0f32; target_frames];
 
-    let tonic_hz = midi_to_hz(60.0 + track.meta.key_root as f32 + global_transpose_st).clamp(220.0, 520.0);
-    let total_bars = (target_frames / bar_frames).max(1);
-    let bars_per_sec = arrangement.bars_per_macro_section(total_bars);
+    let tonic_hz =
+        midi_to_hz(60.0 + track.meta.key_root as f32 + global_transpose_st).clamp(220.0, 520.0);
 
     // 6-voice polyphonic zero-click Rhodes / felt-keys voice pool (natural sustain overlap + chorus harmony!)
     #[derive(Clone, Copy, Default)]
@@ -800,14 +886,12 @@ fn render_melodic_motif(
                       anchor: usize,
                       is_lead: bool| {
         if is_lead {
-            // Smoothly release active voices instead of hard-chopping amplitude (eliminates clicks!)
             for v in voices.iter_mut() {
                 if v.active {
                     v.releasing = true;
                 }
             }
         }
-        // Pick an inactive slot, or the quietest releasing slot
         let mut slot = 0usize;
         let mut best_score = f32::MAX;
         for (idx, v) in voices.iter().enumerate() {
@@ -831,9 +915,9 @@ fn render_melodic_motif(
         voices[slot] = MelVoice {
             active: true,
             releasing: false,
-            hz: hz * 0.9965, // Subtle organic pitch bloom into center pitch
+            hz: hz * 0.9965,
             target_hz: hz,
-            phase_a: 0.0, // Starts at zero-crossing -> mathematically click-free!
+            phase_a: 0.0,
             phase_b: 0.0,
             phase_tine: 0.0,
             vib_phase: 0.0,
@@ -847,7 +931,6 @@ fn render_melodic_motif(
     };
 
     for i in 0..target_frames {
-        // Apply subtle human groove swing to odd subdivisions (matched 1:1 with bass & organic groove!)
         let raw_step = i / step_frames;
         let in_step = i % step_frames;
         let global_step = if raw_step % 2 == 1 && in_step < swing_frames {
@@ -857,19 +940,48 @@ fn render_melodic_motif(
         };
         let bar_idx = global_step / steps_per_bar;
         let step_in_bar = global_step % steps_per_bar;
-        let section = (bar_idx / bars_per_sec) % 4;
-        let bright_mult = arrangement.form.section_brightness(section, arrangement.evolution_depth);
+        let chapter = arrangement.chapter_at(bar_idx, total_bars);
+        let bright_mult = arrangement
+            .form
+            .chapter_brightness(chapter, arrangement.evolution_depth);
 
         if global_step != last_global_step {
             last_global_step = global_step;
-            let variant = arrangement.form.section_theme_variant(section);
-            let pattern = match variant {
-                0 => &motif_a,
-                1 => &motif_ap,
-                _ => &motif_b,
+            let step64 = (bar_idx % 4) * 16 + step_in_bar;
+
+            // Choose active 4-bar theme & progressive chapter staging
+            let note_opt: Option<(i32, f32)> = match chapter {
+                SongChapter::Intro => {
+                    if step_in_bar % 4 == 0 || step_in_bar == 10 {
+                        theme_a[step64].map(|(d, v)| (d, v * 0.78))
+                    } else {
+                        None
+                    }
+                }
+                SongChapter::ThemeA => theme_a[step64],
+                SongChapter::GrooveVerse | SongChapter::LiftPreChorus => theme_ap[step64],
+                SongChapter::ChorusPeak => theme_b[step64],
+                SongChapter::BridgeDream => theme_c[step64],
+                SongChapter::FinalChorus => {
+                    theme_ap[step64].map(|(d, v)| (d, (v * 1.04).min(0.98)))
+                }
+                SongChapter::OutroResolve => {
+                    if bar_idx + 1 >= total_bars {
+                        if step_in_bar == 0 {
+                            Some((0, 0.80))
+                        } else {
+                            None
+                        }
+                    } else if step_in_bar % 4 == 0 {
+                        theme_a[step64].map(|(d, v)| (d, v * 0.76))
+                    } else {
+                        None
+                    }
+                }
             };
-            if let Some((deg_off, vel)) = pattern[step_in_bar] {
-                let chord_deg = arrangement.chord_degree_at(bar_idx) as i32;
+
+            if let Some((deg_off, vel)) = note_opt {
+                let chord_deg = arrangement.chord_degree_for_bar(bar_idx, total_bars) as i32;
                 let total_deg = chord_deg + deg_off;
                 let semi = Arrangement::degree_to_semitones(&rel_scale, total_deg);
                 // Warm singing register (MIDI 56..79 => ~208..784 Hz, never shrill!)
@@ -881,18 +993,18 @@ fn render_melodic_motif(
                     midi -= 12.0;
                 }
                 let hz = midi_to_hz(midi).clamp(205.0, 820.0);
-                let anchor = ((bar_idx * steps_per_bar + step_in_bar) * (harm_len / 32).max(64)) % harm_len;
+                let anchor = ((bar_idx * 16 + step_in_bar) * (harm_len / 32).max(64)) % harm_len;
                 let pan = ((step_in_bar as f32 * 0.85).sin() * 0.20).clamp(-0.26, 0.26);
                 spawn_note(&mut voices, hz, vel, pan, anchor, true);
                 filt_env = (filt_env * 0.35 + 0.55 + 0.45 * vel).min(1.0);
 
-                // Emotional Chorus Blossom: on strong beats in Climax Section B (variant == 2),
-                // gently harmonize with a warm diatonic 3rd below for lush polyphonic lift!
-                let is_chorus_accent = variant == 2
-                    && (step_in_bar == 0
-                        || step_in_bar == steps_per_bar / 2
-                        || step_in_bar == climax_step);
-                if is_chorus_accent {
+                // Lush Chorus & Final-Chorus Harmony Blossom: warm diatonic 3rd below on strong beats
+                let is_peak_chapter =
+                    matches!(chapter, SongChapter::ChorusPeak | SongChapter::FinalChorus);
+                let is_harmony_beat = step_in_bar == 0
+                    || step_in_bar == 8
+                    || (is_peak_chapter && groove.kick_steps[step_in_bar]);
+                if is_peak_chapter && is_harmony_beat {
                     let harm_semi = Arrangement::degree_to_semitones(&rel_scale, total_deg - 2);
                     let mut h_midi = (base_midi + harm_semi) as f32 + global_transpose_st;
                     while h_midi < 53.0 {
@@ -905,7 +1017,7 @@ fn render_melodic_motif(
                     spawn_note(
                         &mut voices,
                         h_hz,
-                        vel * 0.44,
+                        vel * 0.48,
                         (-pan * 1.15).clamp(-0.34, 0.34),
                         (anchor + harm_len / 7) % harm_len,
                         false,
@@ -1029,13 +1141,16 @@ fn render_melodic_motif(
     StereoBuffer::from_channels(sample_rate, left, right)
 }
 
-/// Lush, parsimoniously voice-led evolving chord pad/keys respecting the Plomp-Levelt Low Interval Limit.
+/// Lush, parsimoniously voice-led evolving tape-Rhodes / chord bed respecting the Plomp-Levelt
+/// Low Interval Limit, tracking all 3 multi-section harmonic banks (Home A / Chorus B / Bridge C)
+/// and breathing rhythmically in lockstep with `SharedGroove` across all 8 song chapters!
 #[allow(clippy::too_many_arguments)]
 fn render_chord_weaver(
     harm_src: &StereoBuffer,
     track: &SourceTrack,
     scale_mode: ScaleMode,
     arrangement: &Arrangement,
+    groove: &SharedGroove,
     target_frames: usize,
     sample_rate: u32,
     beat_samples: f32,
@@ -1051,34 +1166,54 @@ fn render_chord_weaver(
 ) -> StereoBuffer {
     let sr = sample_rate as f32;
     let rel_scale = scale_mode.relative_intervals(&track.meta.dominant_scale, track.meta.key_root);
-    let wt = build_source_dna_wavetable(harm_src, sample_rate, planner, 1.78);
+    let wt = build_source_dna_wavetable(harm_src, sample_rate, planner, 1.85);
 
     let n_tones = voicing_notes.clamp(3, 4);
-    let beats_per_chord = arrangement.beats_per_chord.clamp(2.0, 8.0);
-    let chord_frames = ((beat_samples * beats_per_chord).round() as usize).max(1024);
+    // Universal 4/4 bar grid locked 1:1 with Melody, Bass & Drums!
+    let bar_frames = ((beat_samples * 4.0).round() as usize).max(1024);
+    let step_frames = (bar_frames / 16).max(128);
+    let bars_per_chord = arrangement.bars_per_chord();
+    let total_bars = (target_frames / bar_frames).max(1);
     let base_midi = (octave.clamp(-1, 1) as i32 + 4) * 12 + (track.meta.key_root as i32); // ~MIDI 48..72
 
-    let detune_ratio = 2.0f32.powf(detune_cents.clamp(2.0, 9.5) / 1200.0);
-    let glide_coeff = (-1.0 / (swell_ms.clamp(25.0, 260.0) * 0.001 * sr)).exp();
-    let base_fc = warmth_hz.clamp(720.0, 3200.0);
-    let src_mix = source_blend.clamp(0.18, 0.62);
-    let pulse = pulse_depth.clamp(0.0, 0.40);
+    let detune_ratio = 2.0f32.powf(detune_cents.clamp(2.5, 9.5) / 1200.0);
+    let glide_coeff = (-1.0 / (swell_ms.clamp(25.0, 220.0) * 0.001 * sr)).exp();
+    let base_fc = warmth_hz.clamp(680.0, 2500.0);
+    // Deeper source harmonic DNA blend keeps chords nostalgic and glued to the source track!
+    let src_mix = source_blend.clamp(0.32, 0.64);
+    let pulse = pulse_depth.clamp(0.08, 0.42);
 
-    // Solve true parsimonious voice-led chord frequencies respecting Low-Interval-Limit spacing!
-    let chord_freqs = voice_lead_chord_progression(
-        arrangement,
-        &rel_scale,
-        n_tones,
-        base_midi,
-        global_transpose_st,
-    );
-    let prog_len = chord_freqs.len().max(1);
-    let total_bars = (target_frames / chord_frames).max(1);
-    let bars_per_sec = arrangement.bars_per_macro_section(total_bars);
-    // Subtle 11 ms rolled-chord micro-arpeggiation stagger across chord tones on transitions
-    let roll_step_frames = ((0.011 * sr).round() as usize).max(1);
+    // Precompute parsimoniously voice-led chords for ALL 3 harmonic banks (Home A, Chorus B, Bridge C)!
+    let banks: [Vec<[f32; 4]>; 3] = [
+        voice_lead_progression_slice(
+            &arrangement.progression_for_bank(0),
+            &rel_scale,
+            n_tones,
+            base_midi,
+            global_transpose_st,
+        ),
+        voice_lead_progression_slice(
+            &arrangement.progression_for_bank(1),
+            &rel_scale,
+            n_tones,
+            base_midi,
+            global_transpose_st,
+        ),
+        voice_lead_progression_slice(
+            &arrangement.progression_for_bank(2),
+            &rel_scale,
+            n_tones,
+            base_midi,
+            global_transpose_st,
+        ),
+    ];
+    let roll_step_frames = ((0.012 * sr).round() as usize).max(1);
 
-    let mut cur_hz = chord_freqs[0];
+    let mut cur_hz = banks[0][0];
+    let mut prev_chord_hz = banks[0][0];
+    let mut active_chord_hz = banks[0][0];
+    let mut last_chord_key = (usize::MAX, usize::MAX);
+    let mut frames_since_change = 100_000usize;
     let mut ph_l = [0.0f32; 4];
     let mut ph_r = [0.0f32; 4];
     let inv_tones = 1.0 / (n_tones as f32).sqrt();
@@ -1088,8 +1223,7 @@ fn render_chord_weaver(
     let mut ic1_r = 0.0f32;
     let mut ic2_r = 0.0f32;
 
-    // 1-pole 130 Hz HPF on harmonic source texture so chords carry warm full-bodied glue without sub mud!
-    let hp_a = (-TAU * 130.0 / sr).exp();
+    let hp_a = (-TAU * 140.0 / sr).exp();
     let mut hp_pl = 0.0f32;
     let mut hp_pr = 0.0f32;
     let mut hp_ol = 0.0f32;
@@ -1097,43 +1231,102 @@ fn render_chord_weaver(
     let src_len = harm_src.len().max(1);
     let wrap_fade = ((0.040 * sr) as usize).min(src_len / 6).max(16);
 
+    // Smooth Rhodes/keys rhythmic comping envelope synchronized with SharedGroove!
+    let comp_atk = (-1.0 / (0.022 * sr)).exp();
+    let comp_rel = (-1.0 / (0.28 * sr)).exp();
+    let mut comp_env = 0.72f32;
+    let mut last_step = usize::MAX;
+    let swing_frames = ((step_frames as f32 * groove.swing_ratio)
+        .min(0.012 * sr)
+        .round() as usize)
+        .min(step_frames / 4);
+
     let mut left = vec![0.0f32; target_frames];
     let mut right = vec![0.0f32; target_frames];
 
     for i in 0..target_frames {
-        let bar_idx = i / chord_frames;
-        let frame_in_bar = i % chord_frames;
-        let prog_step = bar_idx % prog_len;
-        let prev_step = (bar_idx + prog_len - 1) % prog_len;
-        let local_in_bar = frame_in_bar as f32 / chord_frames as f32;
-        let section = (bar_idx / bars_per_sec) % 4;
-        let bright_mult = arrangement.form.section_brightness(section, arrangement.evolution_depth);
-
-        // Living keyboardist chord-bloom: gentle re-swell on chord changes + warm filter bloom!
-        let swell = if local_in_bar < 0.06 {
-            0.76 + 0.24 * (0.5 - 0.5 * (PI * (local_in_bar / 0.06)).cos())
+        let bar_idx = i / bar_frames;
+        let chapter = arrangement.chapter_at(bar_idx, total_bars);
+        let bank_idx = chapter.harmony_bank();
+        let chord_step = if chapter == SongChapter::OutroResolve && bar_idx + 1 >= total_bars {
+            0
         } else {
-            1.0
+            (bar_idx / bars_per_chord) % banks[bank_idx].len().max(1)
         };
-        let chord_bloom = (-local_in_bar * 3.8).exp() * 0.30;
-        let beat_phase = (i as f32 / beat_samples).fract();
-        let pulse_env = 1.0 - pulse * 0.45 * (1.0 - (TAU * beat_phase).cos());
+        let chord_key = (bank_idx, chord_step);
+        if chord_key != last_chord_key {
+            prev_chord_hz = active_chord_hz;
+            active_chord_hz = banks[bank_idx][chord_step];
+            last_chord_key = chord_key;
+            frames_since_change = 0;
+        } else {
+            frames_since_change = frames_since_change.saturating_add(1);
+        }
+
+        // Groove-locked Rhodes comping pulse (active in Groove/Chorus, dreamy lush swell in Intro/Bridge/Outro!)
+        let raw_step = i / step_frames;
+        let in_step = i % step_frames;
+        let gstep = if raw_step % 2 == 1 && in_step < swing_frames {
+            raw_step.saturating_sub(1)
+        } else {
+            raw_step
+        };
+        let step_in_bar = gstep % 16;
+        let is_pad_chapter = matches!(
+            chapter,
+            SongChapter::Intro | SongChapter::BridgeDream | SongChapter::OutroResolve
+        );
+        if gstep != last_step {
+            last_step = gstep;
+            if is_pad_chapter {
+                if step_in_bar == 0 {
+                    comp_env = 0.94;
+                }
+            } else if step_in_bar == 0 {
+                comp_env = 1.0;
+            } else if groove.kick_steps[step_in_bar] || step_in_bar == 8 {
+                comp_env = (comp_env + 0.34).min(0.96);
+            } else if groove.snare_steps[step_in_bar]
+                && matches!(
+                    chapter,
+                    SongChapter::LiftPreChorus | SongChapter::ChorusPeak | SongChapter::FinalChorus
+                )
+            {
+                comp_env = (comp_env + 0.18).min(0.88);
+            }
+        }
+        let target_floor = if is_pad_chapter { 0.72 } else { 0.56 - pulse * 0.35 };
+        comp_env = if comp_env < target_floor {
+            comp_atk * comp_env + (1.0 - comp_atk) * target_floor
+        } else {
+            comp_rel * comp_env + (1.0 - comp_rel) * target_floor
+        };
+
+        let bright_mult = arrangement
+            .form
+            .chapter_brightness(chapter, arrangement.evolution_depth);
+        let chord_bloom = (-(frames_since_change as f32 / (0.38 * sr))).exp() * 0.34;
+        // Subtle organic tape pitch drift (~+/-2.4 cents) keeps chords alive and analog!
+        let tape_drift = 1.0 + 0.0014 * (TAU * 0.38 * (i as f32 / sr)).sin();
 
         let mut acc_l = 0.0f32;
         let mut acc_r = 0.0f32;
+        let is_wide = matches!(
+            chapter,
+            SongChapter::ChorusPeak | SongChapter::FinalChorus | SongChapter::BridgeDream
+        );
         for t in 0..n_tones {
-            // Rolled-chord stagger: lower voices settle first, upper extensions bloom 11..33 ms later
-            let target_f = if bar_idx > 0 && frame_in_bar < t * roll_step_frames {
-                chord_freqs[prev_step][t]
+            let target_f = if frames_since_change < t * roll_step_frames {
+                prev_chord_hz[t]
             } else {
-                chord_freqs[prog_step][t]
+                active_chord_hz[t]
             };
             cur_hz[t] = glide_coeff * cur_hz[t] + (1.0 - glide_coeff) * target_f;
+            let f_inst = cur_hz[t] * tape_drift;
             let det = if t % 2 == 0 { detune_ratio } else { 1.0 / detune_ratio };
-            ph_l[t] = (ph_l[t] + cur_hz[t] / sr).fract();
-            ph_r[t] = (ph_r[t] + (cur_hz[t] * det) / sr).fract();
-            // Spread chord voices gently across stereo panorama (wider in chorus B, centered bottom!)
-            let spread: f32 = if section == 2 { 1.15 } else { 1.0 };
+            ph_l[t] = (ph_l[t] + f_inst / sr).fract();
+            ph_r[t] = (ph_r[t] + (f_inst * det) / sr).fract();
+            let spread: f32 = if is_wide { 1.18 } else { 0.96 };
             let w_l: f32 = match t {
                 0 => 0.52,
                 1 => (0.5f32 + 0.14 * spread).min(0.72),
@@ -1141,16 +1334,16 @@ fn render_chord_weaver(
                 _ => (0.5f32 + 0.11 * spread).min(0.68),
             };
             let w_r = 1.0 - w_l;
-            // Warm Rhodes/Juno blend: silky wavetable + warm sine body so chords sit richly under melody!
-            let vl = sample_wavetable(&wt, ph_l[t]) * 0.62 + (TAU * ph_l[t]).sin() * 0.38;
-            let vr = sample_wavetable(&wt, ph_r[t]) * 0.62 + (TAU * ph_r[t]).sin() * 0.38;
+            // Warm Rhodes/felt blend: silky wavetable + warm fundamental body
+            let vl = sample_wavetable(&wt, ph_l[t]) * 0.56 + (TAU * ph_l[t]).sin() * 0.44;
+            let vr = sample_wavetable(&wt, ph_r[t]) * 0.56 + (TAU * ph_r[t]).sin() * 0.44;
             acc_l += vl * w_l + vr * w_r;
             acc_r += vr * w_l + vl * w_r;
         }
-        acc_l *= inv_tones * swell * pulse_env;
-        acc_r *= inv_tones * swell * pulse_env;
+        acc_l *= inv_tones * comp_env;
+        acc_r *= inv_tones * comp_env;
 
-        // Weave clean crossfaded high-passed harmonic source audio softly underneath the chords (zero wrap click!)
+        // Weave clean crossfaded high-passed harmonic source DNA underneath the chords!
         let si = i % src_len;
         let wrap_g = if si < wrap_fade {
             0.5 - 0.5 * (PI * si as f32 / wrap_fade as f32).cos()
@@ -1167,12 +1360,12 @@ fn render_chord_weaver(
         hp_pl = sl;
         hp_pr = sr_s;
 
-        let xl = (acc_l * (1.0 - src_mix * 0.32) + hp_ol * src_mix * 0.65 * pulse_env) * 1.12;
-        let xr = (acc_r * (1.0 - src_mix * 0.32) + hp_or * src_mix * 0.65 * pulse_env) * 1.12;
+        let xl = (acc_l * (1.0 - src_mix * 0.34) + hp_ol * src_mix * 0.72 * comp_env) * 1.12;
+        let xr = (acc_r * (1.0 - src_mix * 0.34) + hp_or * src_mix * 0.72 * comp_env) * 1.12;
 
-        // Slow warm filter animation + chord-bloom + lush chorus openness
-        let lfo = (TAU * (i as f32 / (chord_frames as f32 * 2.0))).sin();
-        let fc = (base_fc * bright_mult * (1.0 + chord_bloom + 0.16 * lfo)).clamp(420.0, sr * 0.36);
+        let lfo = (TAU * (i as f32 / (bar_frames as f32 * 4.0))).sin();
+        let fc = (base_fc * bright_mult * (0.88 + chord_bloom + 0.14 * lfo))
+            .clamp(380.0, 2900.0_f32.min(sr * 0.34));
         let g = (PI * fc / sr).tan();
         let k = 1.0 / 0.72;
         let a1 = 1.0 / (1.0 + g * (g + k));
@@ -1198,13 +1391,16 @@ fn render_chord_weaver(
     StereoBuffer::from_channels(sample_rate, left, right)
 }
 
-/// Clean, tight, melodic chord-following bassline (sculpted to avoid boomy 100-250 Hz mud!).
+/// Kick-locked, multi-section melodic bassline that locks 1:1 with `SharedGroove.kick_steps`
+/// and unfolds dynamically across all 8 song chapters (enters warmly at ThemeA, walks through
+/// Verse/Chorus, floats on sustained whole-note roots in the dreamy Bridge, resolves in Outro).
 #[allow(clippy::too_many_arguments)]
 fn render_bass_groove(
     harm_src: &StereoBuffer,
     track: &SourceTrack,
     scale_mode: ScaleMode,
     arrangement: &Arrangement,
+    groove: &SharedGroove,
     target_frames: usize,
     sample_rate: u32,
     beat_samples: f32,
@@ -1220,43 +1416,53 @@ fn render_bass_groove(
     let sr = sample_rate as f32;
     let rel_scale = scale_mode.relative_intervals(&track.meta.dominant_scale, track.meta.key_root);
     let wt = build_source_dna_wavetable(harm_src, sample_rate, planner, 1.45);
-    let mut brng = DeterministicRng::from_seed(pattern_seed, "bass_groove", &[16]);
+    let mut brng = DeterministicRng::from_seed(pattern_seed, "bass_groove_locked", &[16]);
 
-    let beats_per_bar = arrangement.beats_per_chord.clamp(2.0, 8.0);
-    let bar_frames = ((beat_samples * beats_per_bar).round() as usize).max(1024);
+    // Universal 4/4 bar grid locked 1:1 with Melody, Chords & Drums!
+    let bar_frames = ((beat_samples * 4.0).round() as usize).max(1024);
     let step_frames = (bar_frames / 16).max(128);
+    let total_bars = (target_frames / bar_frames).max(1);
+    let swing_frames = ((step_frames as f32 * groove.swing_ratio)
+        .min(0.012 * sr)
+        .round() as usize)
+        .min(step_frames / 4);
 
-    // Musical 16-step bass pattern: solid root on step 0, tasteful syncopated pockets, airy rests!
-    let mut pat_a: [Option<(i32, f32)>; 16] = [None; 16];
+    // Lock core bass anchors directly onto SharedGroove.kick_steps!
+    let mut pat_base: [Option<(i32, f32)>; 16] = [None; 16];
     let walk = melodic_walk.clamp(0.0, 0.70);
-    pat_a[0] = Some((0, 1.0));
-    let candidate_slots = [3usize, 4, 6, 8, 10, 11, 12, 14];
-    for &slot in &candidate_slots {
-        let base_p = if slot == 8 || slot == 6 { 0.70 } else { 0.35 };
-        if brng.chance(base_p) {
-            let deg_off = if brng.chance(walk) {
-                *brng.choose(&[0i32, 0, 2, 4, -1]).unwrap_or(&0)
+    for s in 0..16usize {
+        if groove.kick_steps[s] {
+            let deg_off = if s == 0 {
+                0
+            } else if brng.chance(walk * 0.55) {
+                *brng.choose(&[0i32, 0, 4]).unwrap_or(&0)
             } else {
                 0
             };
-            let vel = if slot % 4 == 0 { 0.90 } else { 0.72 };
-            pat_a[slot] = Some((deg_off, vel));
+            let vel = if s == 0 { 1.0 } else { 0.84 };
+            pat_base[s] = Some((deg_off, vel));
         }
     }
+    // Add one tasteful melodic passing fill on step 8 or 12 if not already hit by a kick
+    if pat_base[8].is_none() && brng.chance(0.55) {
+        pat_base[8] = Some((*brng.choose(&[0i32, 4, 2]).unwrap_or(&0), 0.76));
+    }
 
-    // Turnaround bar 4 adds a melodic passing note on step 14 leading back into bar 1 tonic!
-    let mut pat_turn = pat_a;
-    pat_turn[14] = Some((*brng.choose(&[4i32, -1, 2]).unwrap_or(&4), 0.80));
+    // Active Chorus / Verse variation adds tasteful melodic walk on steps 12/14
+    let mut pat_active = pat_base;
+    if pat_active[12].is_none() && brng.chance(0.50 + walk * 0.30) {
+        pat_active[12] = Some((*brng.choose(&[4i32, 2, 0]).unwrap_or(&4), 0.74));
+    }
+    let mut pat_turn = pat_active;
+    pat_turn[14] = Some((*brng.choose(&[4i32, -1, 2]).unwrap_or(&4), 0.82));
 
     let base_midi = (octave.clamp(1, 2) as i32 + 1) * 12 + (track.meta.key_root as i32); // ~36..55
-    let atk_coeff = (-1.0 / (0.009 * sr)).exp(); // Smooth 9 ms warm attack -> zero bass onset pop!
-    let dec_coeff = (-1.0 / (decay_secs.clamp(0.18, 0.52) * sr)).exp();
-    let glide = (-1.0 / (0.022 * sr)).exp();
+    let atk_coeff = (-1.0 / (0.009 * sr)).exp();
+    let dec_short = (-1.0 / (decay_secs.clamp(0.20, 0.54) * sr)).exp();
+    let dec_pad = (-1.0 / (1.35 * sr)).exp(); // Long warm sustain for dreamy Bridge whole-notes!
+    let glide = (-1.0 / (0.024 * sr)).exp();
     let base_fc = cutoff_hz.clamp(140.0, 460.0);
-    let drv = warmth.clamp(1.0, 1.75);
-    // Match exact human groove swing of MelodicMotif & OrganicGroove so rhythm section locks 1:1!
-    let swing_frames = ((step_frames as f32 * 0.075).min(0.012 * sr).round() as usize)
-        .min(step_frames / 4);
+    let drv = warmth.clamp(1.0, 1.72);
 
     let mut left = vec![0.0f32; target_frames];
     let mut right = vec![0.0f32; target_frames];
@@ -1283,14 +1489,58 @@ fn render_bass_groove(
         };
         let bar_idx = gstep / 16;
         let step_in_bar = gstep % 16;
+        let chapter = arrangement.chapter_at(bar_idx, total_bars);
+        let is_sustained_chapter = matches!(
+            chapter,
+            SongChapter::BridgeDream | SongChapter::OutroResolve | SongChapter::Intro
+        );
+
         if gstep != last_step {
             last_step = gstep;
-            let pat = if bar_idx % 4 == 3 { &pat_turn } else { &pat_a };
-            if let Some((deg_off, vel)) = pat[step_in_bar] {
-                let chord_deg = arrangement.chord_degree_at(bar_idx) as i32;
-                let next_chord_deg = arrangement.chord_degree_at(bar_idx + 1) as i32;
-                // Counterpoint passing-tone approach: on turnaround step 14 before a chord change,
-                // step smoothly 1 scale degree above or below the upcoming root!
+            let hit_opt: Option<(i32, f32)> = match chapter {
+                SongChapter::Intro => {
+                    // Only a soft subtle anticipation root on the last bar of Intro before ThemeA drops!
+                    if arrangement.is_chapter_transition_bar(bar_idx, total_bars) && step_in_bar == 0 {
+                        Some((0, 0.55))
+                    } else {
+                        None
+                    }
+                }
+                SongChapter::ThemeA => pat_base[step_in_bar],
+                SongChapter::GrooveVerse | SongChapter::LiftPreChorus => {
+                    if bar_idx % 4 == 3 || arrangement.is_chapter_transition_bar(bar_idx, total_bars) {
+                        pat_turn[step_in_bar]
+                    } else {
+                        pat_active[step_in_bar]
+                    }
+                }
+                SongChapter::ChorusPeak | SongChapter::FinalChorus => {
+                    if bar_idx % 2 == 1 {
+                        pat_turn[step_in_bar].map(|(d, v)| (d, (v * 1.05).min(1.0)))
+                    } else {
+                        pat_active[step_in_bar].map(|(d, v)| (d, (v * 1.05).min(1.0)))
+                    }
+                }
+                SongChapter::BridgeDream => {
+                    // Dreamy half-time sustained whole-note roots while drums step out!
+                    if step_in_bar == 0 {
+                        Some((0, 0.72))
+                    } else {
+                        None
+                    }
+                }
+                SongChapter::OutroResolve => {
+                    if step_in_bar == 0 && bar_idx + 2 >= total_bars {
+                        Some((0, 0.58))
+                    } else {
+                        None
+                    }
+                }
+            };
+
+            if let Some((deg_off, vel)) = hit_opt {
+                let chord_deg = arrangement.chord_degree_for_bar(bar_idx, total_bars) as i32;
+                let next_chord_deg = arrangement.chord_degree_for_bar(bar_idx + 1, total_bars) as i32;
                 let target_deg = if step_in_bar == 14 && next_chord_deg != chord_deg {
                     let dir = (next_chord_deg - chord_deg).signum();
                     next_chord_deg - dir
@@ -1299,8 +1549,6 @@ fn render_bass_groove(
                 };
                 let semi = Arrangement::degree_to_semitones(&rel_scale, target_deg);
                 let mut midi = (base_midi + semi) as f32 + global_transpose_st;
-                // Low Interval Limit: keep deep bass clean (MIDI 32..48 => ~52..131 Hz),
-                // avoiding muddy 3rds in the deepest sub octave (< MIDI 41)
                 if deg_off == 2 && midi < 41.0 {
                     midi = (base_midi + Arrangement::degree_to_semitones(&rel_scale, chord_deg)) as f32
                         + global_transpose_st;
@@ -1314,11 +1562,12 @@ fn render_bass_groove(
                 target_hz = midi_to_hz(midi);
                 cur_vel = vel;
                 in_atk = true;
-                filt_env = (filt_env * 0.35 + 0.60 + 0.35 * vel).min(1.0);
+                filt_env = (filt_env * 0.35 + 0.58 + 0.35 * vel).min(1.0);
             }
         }
 
         cur_hz = glide * cur_hz + (1.0 - glide) * target_hz;
+        let dec_coeff = if is_sustained_chapter { dec_pad } else { dec_short };
         if in_atk {
             env = atk_coeff * env + (1.0 - atk_coeff) * cur_vel;
             if env >= cur_vel * 0.96 {
@@ -1331,11 +1580,13 @@ fn render_bass_groove(
 
         ph_sub = (ph_sub + cur_hz / sr).fract();
         ph_body = (ph_body + (cur_hz * 2.0) / sr).fract();
-        // Clean sub fundamental + defined 2nd-harmonic melodic body so bass reads clearly on headphones!
         let osc = (TAU * ph_sub).sin() * 0.64 + sample_wavetable(&wt, ph_body) * 0.36;
         let sat = (osc * drv).tanh() / drv.tanh().max(0.5);
 
-        let fc = (base_fc * (0.75 + 0.95 * filt_env)).clamp(100.0, 720.0);
+        let bright_mult = arrangement
+            .form
+            .chapter_brightness(chapter, arrangement.evolution_depth);
+        let fc = (base_fc * bright_mult * (0.72 + 0.90 * filt_env)).clamp(100.0, 740.0);
         let lp_a = 1.0 - (-TAU * fc / sr).exp();
         lp1 += lp_a * (sat - lp1);
         lp2 += lp_a * (lp1 - lp2);
@@ -1348,10 +1599,13 @@ fn render_bass_groove(
     StereoBuffer::from_channels(sample_rate, left, right)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_varispeed(
     src: &StereoBuffer,
+    arrangement: &Arrangement,
     target_frames: usize,
     sample_rate: u32,
+    beat_samples: f32,
     rate: f32,
     offset_samples: f32,
     reverse: bool,
@@ -1364,12 +1618,14 @@ fn render_varispeed(
     let step = rate * dir;
     let mut pos = offset_samples.rem_euclid(src_len);
 
-    // Smooth 35 ms cosine wraparound + gentle transient tamer so background source-DNA texture
-    // glides smoothly like warm tape without off-grid percussive pops clashing against the groove!
+    let bar_frames = ((beat_samples * 4.0).round() as usize).max(1024);
+    let total_bars = (target_frames / bar_frames).max(1);
+
+    // Smooth 35 ms cosine wraparound + gentle transient tamer + chapter-breathing warm tape filter
+    // so ghostly hints of the original track glue effortlessly into the song's groove and emotional arc!
     let fade = (sr * 0.035).min(src_len * 0.12).max(16.0);
     let fast_a = (-1.0 / (0.005 * sr)).exp();
     let slow_a = (-1.0 / (0.085 * sr)).exp();
-    let lp_a = 1.0 - (-TAU * 4800.0_f32.min(sr * 0.42) / sr).exp();
     let mut env_fast = 0.01f32;
     let mut env_slow = 0.01f32;
     let mut lp_l = 0.0f32;
@@ -1399,8 +1655,18 @@ fn render_varispeed(
             1.0
         };
 
-        lp_l += lp_a * (l * tame - lp_l);
-        lp_r += lp_a * (r * tame - lp_r);
+        // Subtle bar-synced chapter filter bloom (warm velvet in Intro/Outro, lush & open in Chorus/Bridge)
+        let bar_idx = i / bar_frames;
+        let chapter = arrangement.chapter_at(bar_idx, total_bars);
+        let bright = arrangement
+            .form
+            .chapter_brightness(chapter, arrangement.evolution_depth);
+        let bar_breath = 0.90 + 0.10 * (TAU * (i as f32 / bar_frames as f32)).cos();
+        let fc = (3600.0 * bright).clamp(1600.0, 5200.0_f32.min(sr * 0.42));
+        let lp_a = 1.0 - (-TAU * fc / sr).exp();
+
+        lp_l += lp_a * (l * tame * bar_breath - lp_l);
+        lp_r += lp_a * (r * tame * bar_breath - lp_r);
         left[i] = lp_l;
         right[i] = lp_r;
         pos += step;
@@ -1408,20 +1674,23 @@ fn render_varispeed(
     StereoBuffer::from_channels(sample_rate, left, right)
 }
 
-/// Cohesive, zero-click, melody-locked organic groove engine:
-/// Locks 1:1 to the Arrangement bar grid and human swing of MelodicMotif & BassGroove,
-/// blending warm analog downtempo kick + tape-filtered source-DNA backbeat snare/rim (beats 2 & 4)
-/// + silky brushed swung shaker/hat air with true song-arc entrance & chorus lift.
+/// Cohesive, zero-click, melody-locked 8-chapter Organic Tape Drum Kit:
+/// Strictly locked 1:1 to the universal 4/4 bar grid and `SharedGroove` (kick_steps, snare_steps,
+/// swing_ratio) with real 8-chapter progression (whisper air in Intro -> kick+hats in ThemeA ->
+/// warm 2/4 backbeat snare in GrooveVerse -> musical 1-bar turnaround fills & brushed air swells
+/// into Chorus -> full 16th groove + warm crash wash in ChorusPeak -> clean breakdown dropout in
+/// BridgeDream with rising swell -> triumphant FinalChorus -> graceful Outro fadeout!).
 #[allow(clippy::too_many_arguments)]
 fn render_beat_slicer(
     src: &StereoBuffer,
     track: &SourceTrack,
     arrangement: &Arrangement,
+    groove: &SharedGroove,
     target_frames: usize,
     sample_rate: u32,
     beat_samples: f32,
     steps: usize,
-    subdivision_beats: f32,
+    _subdivision_beats: f32,
     euclidean_pulses: usize,
     pattern_seed: u64,
     reverse_chance: f32,
@@ -1436,20 +1705,20 @@ fn render_beat_slicer(
     let mut right = vec![0.0f32; target_frames];
     let mut pat_rng = DeterministicRng::from_seed(
         pattern_seed,
-        "organic_groove",
+        "organic_song_kit",
         &[steps as u64, euclidean_pulses as u64],
     );
 
-    // Exact 16-step per bar grid & identical human swing (~7.5%, <= 12 ms) as MelodicMotif & BassGroove!
-    let beats_per_bar = arrangement.beats_per_chord.clamp(2.0, 8.0);
-    let bar_frames = ((beat_samples * beats_per_bar).round() as usize).max(1024);
+    // Universal 4/4 bar grid & identical human swing as MelodicMotif, BassGroove & ChordWeaver!
+    let bar_frames = ((beat_samples * 4.0).round() as usize).max(1024);
     let step_frames = (bar_frames / 16).max(128);
-    let swing_frames = ((step_frames as f32 * 0.075).min(0.012 * sr).round() as usize)
+    let swing_frames = ((step_frames as f32 * groove.swing_ratio)
+        .min(0.012 * sr)
+        .round() as usize)
         .min(step_frames / 4);
     let total_bars = (target_frames / bar_frames).max(1);
-    let bars_per_sec = arrangement.bars_per_macro_section(total_bars);
 
-    // Collect onset anchors from source track to color the brushed snare/shaker with authentic source DNA
+    // Source onset anchors for warm brushed tape texture
     let sr_ratio = sr / track.meta.sample_rate.max(1) as f32;
     let src_len = src.len().max(1);
     let mut anchors: Vec<usize> = track
@@ -1462,33 +1731,18 @@ fn render_beat_slicer(
         anchors = (0..8).map(|k| (k * src_len) / 8).collect();
     }
 
-    // Choose a warm, cohesive, melody-friendly downtempo kick pocket (never random chaotic pops!)
-    let kick_pockets: [&[usize]; 4] = [
-        &[0, 10],        // Spacious chillwave / downtempo classic
-        &[0, 6, 10],     // Warm syncopated head-nod pocket
-        &[0, 8, 10],     // Grounded melodic four-floor-lite pulse
-        &[0, 3, 8, 14],  // Rolling organic downtempo pocket
-    ];
-    let pocket_idx = ((pattern_seed as usize) + euclidean_pulses) % kick_pockets.len();
-    let mut kick_mask = [false; 16];
-    for &st in kick_pockets[pocket_idx] {
-        kick_mask[st] = true;
-    }
-    if euclidean_pulses >= 10 && subdivision_beats <= 0.35 {
-        kick_mask[10] = true;
-    }
-
-    // Subtle harmonic tuning of the warm drum body to key root (stays deeply musical, ~46..58 Hz!)
+    // Subtle key-root harmonic tuning of the warm analog kit (~46..58 Hz kick, woody warm snare & tom)
     let root_kick_hz = midi_to_hz(30.0 + (track.meta.key_root % 12) as f32).clamp(45.0, 62.0);
     let snare_tone_hz = (root_kick_hz * 3.45).clamp(165.0, 225.0);
+    let tom_base_hz = (root_kick_hz * 2.0).clamp(88.0, 128.0);
     let src_rate_base = (global_pitch_ratio
         * 2.0f32.powf((pitch_jitter_semitones.clamp(-4.0, 4.0) * 0.15) / 12.0))
-    .clamp(0.70, 1.35);
-    let brush_softness = (slice_fade_ms.clamp(8.0, 26.0) * 0.001).clamp(0.008, 0.024);
-    let ghost_prob = (stutter_chance.clamp(0.0, 0.35) + 0.25).clamp(0.20, 0.60);
+    .clamp(0.75, 1.30);
+    let brush_softness = (slice_fade_ms.clamp(9.0, 26.0) * 0.001).clamp(0.009, 0.024);
+    let ghost_prob = (stutter_chance.clamp(0.0, 0.35) + 0.22).clamp(0.18, 0.55);
     let rev_swell_prob = reverse_chance.clamp(0.0, 0.35);
 
-    // Warm kit voice states (smooth continuous synthesis -> mathematically zero clicks!)
+    // Continuous click-free kit voice states
     let mut kick_age = 10.0f32;
     let mut kick_phase = 0.0f32;
     let mut kick_vel = 0.0f32;
@@ -1504,23 +1758,39 @@ fn render_beat_slicer(
     let mut hat_src_pos = 0.0f32;
     let mut hat_pan = 0.0f32;
 
-    // Warm tape tone shapers for snare source DNA (260 Hz .. 3.1 kHz) and silky brush air (3.0 .. 6.2 kHz)
-    let sn_hp_a = (-TAU * 260.0 / sr).exp();
-    let sn_lp_a = 1.0 - (-TAU * 3050.0_f32.min(sr * 0.38) / sr).exp();
+    // Warm melodic fill tom + velvety brushed crash/air wash for chapter entries!
+    let mut tom_age = 10.0f32;
+    let mut tom_phase = 0.0f32;
+    let mut tom_hz = tom_base_hz;
+    let mut tom_vel = 0.0f32;
+    let mut tom_pan = 0.0f32;
+
+    let mut wash_age = 10.0f32;
+    let mut wash_vel = 0.0f32;
+
+    // Warm tape tone shapers
+    let sn_hp_a = (-TAU * 250.0 / sr).exp();
+    let sn_lp_a = 1.0 - (-TAU * 2900.0_f32.min(sr * 0.38) / sr).exp();
     let mut sn_hp_prev = 0.0f32;
     let mut sn_hp_out = 0.0f32;
     let mut sn_lp1 = 0.0f32;
     let mut sn_lp2 = 0.0f32;
 
     let hat_hp_a = (-TAU * 3100.0_f32.min(sr * 0.36) / sr).exp();
-    let hat_lp_a = 1.0 - (-TAU * 6200.0_f32.min(sr * 0.42) / sr).exp();
+    let hat_lp_a = 1.0 - (-TAU * 6000.0_f32.min(sr * 0.42) / sr).exp();
     let mut hat_hp_prev = 0.0f32;
     let mut hat_hp_out = 0.0f32;
     let mut hat_lp = 0.0f32;
 
-    // Deterministic gentle pink/vinyl brush noise generator (zero harsh metallic ringing)
+    let wash_hp_a = (-TAU * 1800.0_f32.min(sr * 0.34) / sr).exp();
+    let wash_lp_a = 1.0 - (-TAU * 5200.0_f32.min(sr * 0.42) / sr).exp();
+    let mut wash_hp_prev = 0.0f32;
+    let mut wash_hp_out = 0.0f32;
+    let mut wash_lp = 0.0f32;
+
     let mut noise_state: u64 = pattern_seed ^ 0xA5A5_5A5A_1234_5678;
     let mut last_gstep = usize::MAX;
+    let mut prev_chapter = SongChapter::Intro;
 
     for i in 0..target_frames {
         let raw_step = i / step_frames;
@@ -1532,88 +1802,205 @@ fn render_beat_slicer(
         };
         let bar_idx = gstep / 16;
         let step_in_bar = gstep % 16;
-        let section = (bar_idx / bars_per_sec) % 4;
+        let chapter = arrangement.chapter_at(bar_idx, total_bars);
+        let is_trans_bar = arrangement.is_chapter_transition_bar(bar_idx, total_bars);
 
         if gstep != last_gstep {
             last_gstep = gstep;
-            let is_intro_build = arrangement.form == PhraseForm::BuildReturn && section == 0;
-            let is_chorus = section == 2;
-            let is_turnaround_bar = bar_idx % 4 == 3;
 
-            // 1. Kick trigger (warm downbeat anchor + cohesive pocket; softer heartbeat in BuildReturn intro)
-            let kick_hit = if is_intro_build {
-                step_in_bar == 0 || step_in_bar == 8
-            } else {
-                kick_mask[step_in_bar]
-                    || (is_turnaround_bar && step_in_bar == 14)
-                    || (is_chorus && step_in_bar == 6 && pat_rng.chance(0.45))
-            };
-            if kick_hit {
-                kick_age = 0.0;
-                kick_phase = 0.0; // Zero-crossing start -> zero click!
-                kick_vel = if is_intro_build {
-                    0.58
-                } else if step_in_bar == 0 {
-                    0.96
-                } else if step_in_bar == 8 {
-                    0.82
+            // Warm brushed cymbal/air bloom right on major Chapter downbeats!
+            if step_in_bar == 0
+                && chapter != prev_chapter
+                && matches!(
+                    chapter,
+                    SongChapter::GrooveVerse | SongChapter::ChorusPeak | SongChapter::FinalChorus
+                )
+            {
+                wash_age = 0.0;
+                wash_vel = if chapter == SongChapter::GrooveVerse {
+                    0.45
                 } else {
-                    0.74
+                    0.72
                 };
             }
+            if step_in_bar == 0 {
+                prev_chapter = chapter;
+            }
 
-            // 2. Backbeat Snare / Brushed Rim strictly on beats 2 & 4 (steps 4 & 12) + gentle bar-4 ghost
-            let is_backbeat = step_in_bar == 4 || step_in_bar == 12;
-            let is_ghost = !is_intro_build
-                && ((is_turnaround_bar && step_in_bar == 15)
-                    || (step_in_bar == 15 && pat_rng.chance(ghost_prob * 0.45)));
-            if (!is_intro_build && is_backbeat) || is_ghost {
+            let is_chorus = matches!(
+                chapter,
+                SongChapter::ChorusPeak | SongChapter::FinalChorus
+            );
+            let is_turnaround = bar_idx % 4 == 3;
+
+            // --- 1. Kick (strictly locked to SharedGroove.kick_steps, staged by SongChapter!) ---
+            let kick_vel_opt: Option<f32> = match chapter {
+                SongChapter::Intro | SongChapter::BridgeDream | SongChapter::OutroResolve => None,
+                SongChapter::ThemeA => {
+                    if groove.kick_steps[step_in_bar] {
+                        Some(if step_in_bar == 0 { 0.80 } else { 0.62 })
+                    } else {
+                        None
+                    }
+                }
+                SongChapter::GrooveVerse | SongChapter::LiftPreChorus => {
+                    if groove.kick_steps[step_in_bar] {
+                        Some(if step_in_bar == 0 { 0.94 } else { 0.76 })
+                    } else if is_turnaround && step_in_bar == 14 {
+                        Some(0.68)
+                    } else {
+                        None
+                    }
+                }
+                SongChapter::ChorusPeak | SongChapter::FinalChorus => {
+                    if groove.kick_steps[step_in_bar] {
+                        Some(if step_in_bar == 0 { 0.98 } else { 0.82 })
+                    } else if is_turnaround && step_in_bar == 14 {
+                        Some(0.76)
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(kv) = kick_vel_opt {
+                kick_age = 0.0;
+                kick_phase = 0.0;
+                kick_vel = kv;
+            }
+
+            // --- 2. Warm Brushed 2/4 Backbeat Snare & Musical Chapter Turnaround Fills ---
+            let mut trig_snare: Option<(f32, bool)> = None;
+            let is_backbeat = groove.snare_steps[step_in_bar];
+            match chapter {
+                SongChapter::Intro | SongChapter::ThemeA | SongChapter::OutroResolve => {
+                    // Gentle brushed pickup only on the very last step before GrooveVerse drops!
+                    if chapter == SongChapter::ThemeA && is_trans_bar && step_in_bar == 14 {
+                        trig_snare = Some((0.46, false));
+                    }
+                }
+                SongChapter::BridgeDream => {
+                    // Rising soft brushed snare roll on the final half-bar leading back into FinalChorus!
+                    if is_trans_bar && matches!(step_in_bar, 10 | 12 | 14 | 15) {
+                        let swell = match step_in_bar {
+                            10 => 0.30,
+                            12 => 0.44,
+                            14 => 0.60,
+                            _ => 0.74,
+                        };
+                        trig_snare = Some((swell, false));
+                    }
+                }
+                SongChapter::GrooveVerse
+                | SongChapter::LiftPreChorus
+                | SongChapter::ChorusPeak
+                | SongChapter::FinalChorus => {
+                    if is_backbeat {
+                        let base_v = if is_chorus { 0.84 } else { 0.74 };
+                        trig_snare = Some((base_v, false));
+                    } else if is_trans_bar && step_in_bar == 15 {
+                        trig_snare = Some((0.56, false));
+                    } else if (is_turnaround && step_in_bar == 15)
+                        || (step_in_bar == 15 && pat_rng.chance(ghost_prob * 0.40))
+                    {
+                        trig_snare = Some((0.32, pat_rng.chance(rev_swell_prob)));
+                    }
+                }
+            }
+            if let Some((sv, rev)) = trig_snare {
                 snare_age = 0.0;
                 snare_phase = 0.0;
-                snare_vel = if is_backbeat {
-                    if step_in_bar == 12 && is_chorus {
-                        0.88
-                    } else {
-                        0.78
-                    }
-                } else {
-                    0.34
-                };
+                snare_vel = sv;
                 let anc = anchors[(bar_idx * 4 + step_in_bar) % anchors.len()];
                 snare_src_pos = anc as f32;
-                snare_rev = is_ghost && pat_rng.chance(rev_swell_prob);
+                snare_rev = rev;
             }
 
-            // 3. Silky Swung Hi-Hat / Brushed Vinyl Shaker Air (8ths + soft swung offbeat whispers)
-            let is_eighth = step_in_bar % 2 == 0;
-            let is_whisper = step_in_bar % 4 == 3 && (is_chorus || pat_rng.chance(0.45));
-            if is_eighth || is_whisper {
-                hat_age = 0.0;
-                hat_vel = if is_whisper {
-                    0.26
-                } else if step_in_bar % 4 == 2 {
-                    if is_chorus { 0.62 } else { 0.50 } // Soft offbeat groove lift
-                } else if step_in_bar == 0 {
-                    0.46
-                } else {
-                    0.38
+            // --- 3. Warm Melodic Tom Turnaround Fill on Chapter Transitions (steps 10, 12, 14) ---
+            if is_trans_bar
+                && matches!(
+                    chapter,
+                    SongChapter::ThemeA | SongChapter::GrooveVerse | SongChapter::LiftPreChorus
+                )
+                && matches!(step_in_bar, 10 | 13 | 14)
+            {
+                tom_age = 0.0;
+                tom_phase = 0.0;
+                let (mult, pan, vel) = match step_in_bar {
+                    10 => (1.33, -0.22, 0.56),
+                    13 => (1.12, 0.08, 0.64),
+                    _ => (0.94, 0.24, 0.72),
                 };
-                if is_intro_build {
-                    hat_vel *= 0.85;
+                tom_hz = tom_base_hz * mult;
+                tom_pan = pan;
+                tom_vel = vel;
+            }
+
+            // --- 4. Silky Swung Vinyl Brushed Shaker / Hat Air (staged progressively across chapters!) ---
+            let hat_vel_opt: Option<f32> = match chapter {
+                SongChapter::Intro => {
+                    // Enter gently halfway through Intro as an airy brushed pulse!
+                    if (bar_idx >= 2 || is_trans_bar) && step_in_bar % 4 == 2 {
+                        Some(0.32)
+                    } else {
+                        None
+                    }
                 }
+                SongChapter::ThemeA => {
+                    if step_in_bar % 2 == 0 {
+                        Some(if step_in_bar % 4 == 2 { 0.46 } else { 0.32 })
+                    } else {
+                        None
+                    }
+                }
+                SongChapter::GrooveVerse | SongChapter::LiftPreChorus => {
+                    if step_in_bar % 2 == 0 {
+                        Some(if step_in_bar % 4 == 2 { 0.54 } else { 0.38 })
+                    } else if step_in_bar % 4 == 3 && pat_rng.chance(0.45) {
+                        Some(0.24)
+                    } else {
+                        None
+                    }
+                }
+                SongChapter::ChorusPeak | SongChapter::FinalChorus => {
+                    // Full 16th-note brushed shaker momentum lifting the Chorus!
+                    if step_in_bar % 2 == 0 {
+                        Some(if step_in_bar % 4 == 2 { 0.62 } else { 0.44 })
+                    } else {
+                        Some(0.26)
+                    }
+                }
+                SongChapter::BridgeDream => {
+                    // Spacious airy whisper on offbeats only during the dreamy breakdown
+                    if step_in_bar % 4 == 2 {
+                        Some(0.26)
+                    } else {
+                        None
+                    }
+                }
+                SongChapter::OutroResolve => {
+                    if bar_idx + 1 < total_bars && step_in_bar % 4 == 2 {
+                        Some(0.24)
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(hv) = hat_vel_opt {
+                hat_age = 0.0;
+                hat_vel = hv;
                 let anc = anchors[(bar_idx * 7 + step_in_bar * 3) % anchors.len()];
                 hat_src_pos = anc as f32;
                 hat_pan = if step_in_bar % 4 == 2 { 0.22 } else { -0.18 };
             }
         }
 
-        // Advance lightweight deterministic white/brush noise
+        // Advance lightweight deterministic pink/brush noise
         noise_state = noise_state
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
         let white = ((noise_state >> 33) as f32 / (u32::MAX as f32)) * 2.0 - 1.0;
 
-        // --- Render Kick (warm zero-click analog thump: 5.5 ms cosine attack, smooth pitch drop) ---
+        // --- Render Kick (warm zero-click felt analog thump) ---
         let mut kick_out = 0.0f32;
         if kick_age < 0.34 {
             kick_age += inv_sr;
@@ -1623,18 +2010,19 @@ fn render_beat_slicer(
                 1.0
             };
             let env = atk * (-kick_age / 0.125).exp() * kick_vel;
-            let pitch_env = (-kick_age / 0.032).exp();
-            let k_hz = root_kick_hz + 68.0 * pitch_env;
+            let pitch_env = (-kick_age / 0.030).exp();
+            let k_hz = root_kick_hz + 62.0 * pitch_env;
             kick_phase = (kick_phase + k_hz * inv_sr).fract();
-            let body = (TAU * kick_phase).sin() * 0.84 + (TAU * kick_phase * 2.0).sin() * 0.16 * pitch_env;
-            kick_out = (body * 1.25).tanh() * env * 0.92;
+            let body =
+                (TAU * kick_phase).sin() * 0.86 + (TAU * kick_phase * 2.0).sin() * 0.14 * pitch_env;
+            kick_out = (body * 1.22).tanh() * env * 0.90;
         }
 
-        // --- Render Backbeat Snare/Rim (warm body + de-clicked warm-filtered source-DNA texture) ---
+        // --- Render Warm Brushed Snare / Rim ---
         let mut snare_out = 0.0f32;
         if snare_age < 0.28 {
             snare_age += inv_sr;
-            let atk_t = brush_softness.clamp(0.008, 0.016);
+            let atk_t = brush_softness.clamp(0.009, 0.017);
             let atk = if snare_age < atk_t {
                 0.5 - 0.5 * (PI * (snare_age / atk_t)).cos()
             } else {
@@ -1642,31 +2030,49 @@ fn render_beat_slicer(
             };
             let body_env = atk * (-snare_age / 0.068).exp();
             let brush_env = atk * (-snare_age / 0.095).exp();
-            let s_hz = snare_tone_hz * (0.72 + 0.28 * (-snare_age / 0.025).exp());
+            let s_hz = snare_tone_hz * (0.74 + 0.26 * (-snare_age / 0.025).exp());
             snare_phase = (snare_phase + s_hz * inv_sr).fract();
             let body = (TAU * snare_phase).sin() * body_env * 0.42;
 
-            // Source percussive DNA woven gently into the snare brush (filtered smooth 260 Hz..3.05 kHz!)
             let src_m = 0.5
                 * (sample_hermite(&src.left, snare_src_pos)
                     + sample_hermite(&src.right, snare_src_pos));
             snare_src_pos += if snare_rev { -src_rate_base } else { src_rate_base };
-            let raw_tex = src_m * 0.62 + white * 0.38;
+            let raw_tex = src_m * 0.60 + white * 0.40;
             sn_hp_out = sn_hp_a * (sn_hp_out + raw_tex - sn_hp_prev);
             sn_hp_prev = raw_tex;
             sn_lp1 += sn_lp_a * (sn_hp_out - sn_lp1);
             sn_lp2 += sn_lp_a * (sn_lp1 - sn_lp2);
-            let brush = sn_lp2 * brush_env * 0.62;
+            let brush = sn_lp2 * brush_env * 0.58;
 
-            snare_out = ((body + brush) * 1.15).tanh() * snare_vel * 0.72;
+            snare_out = ((body + brush) * 1.14).tanh() * snare_vel * 0.70;
         }
 
-        // --- Render Silky Swung Hi-Hat / Brushed Shaker Air (soft 12 ms brush -> ZERO harsh tick!) ---
+        // --- Render Warm Melodic Fill Tom ---
+        let mut tom_l = 0.0f32;
+        let mut tom_r = 0.0f32;
+        if tom_age < 0.26 {
+            tom_age += inv_sr;
+            let atk = if tom_age < 0.007 {
+                0.5 - 0.5 * (PI * (tom_age / 0.007)).cos()
+            } else {
+                1.0
+            };
+            let t_env = atk * (-tom_age / 0.11).exp() * tom_vel;
+            let thz = tom_hz * (0.84 + 0.16 * (-tom_age / 0.032).exp());
+            tom_phase = (tom_phase + thz * inv_sr).fract();
+            let tsig = (TAU * tom_phase).sin() * t_env * 0.65;
+            let pa = (tom_pan + 1.0) * 0.25 * PI;
+            tom_l = tsig * pa.cos() * 1.2;
+            tom_r = tsig * pa.sin() * 1.2;
+        }
+
+        // --- Render Silky Swung Hi-Hat / Brushed Vinyl Shaker Air ---
         let mut hat_l = 0.0f32;
         let mut hat_r = 0.0f32;
         if hat_age < 0.14 {
             hat_age += inv_sr;
-            let atk_t = (brush_softness * 0.9).clamp(0.009, 0.018);
+            let atk_t = (brush_softness * 0.92).clamp(0.010, 0.018);
             let atk = if hat_age < atk_t {
                 0.5 - 0.5 * (PI * (hat_age / atk_t)).cos()
             } else {
@@ -1680,15 +2086,30 @@ fn render_beat_slicer(
             hat_hp_out = hat_hp_a * (hat_hp_out + tex - hat_hp_prev);
             hat_hp_prev = tex;
             hat_lp += hat_lp_a * (hat_hp_out - hat_lp);
-            let h_sig = hat_lp * h_env * 0.30;
+            let h_sig = hat_lp * h_env * 0.28;
             let pa = (hat_pan + 1.0) * 0.25 * PI;
             hat_l = h_sig * pa.cos() * 1.2;
             hat_r = h_sig * pa.sin() * 1.2;
         }
 
-        // Center kick & snare for tight mono cohesion; softly widen brushed shaker air
-        left[i] = kick_out + snare_out + hat_l;
-        right[i] = kick_out + snare_out + hat_r;
+        // --- Render Velvety Brushed Chapter-Entry Air Wash (gentle 1.1 s silk bloom!) ---
+        let mut wash_out = 0.0f32;
+        if wash_age < 1.3 {
+            wash_age += inv_sr;
+            let atk = if wash_age < 0.045 {
+                0.5 - 0.5 * (PI * (wash_age / 0.045)).cos()
+            } else {
+                1.0
+            };
+            let w_env = atk * (-wash_age / 0.38).exp() * wash_vel;
+            wash_hp_out = wash_hp_a * (wash_hp_out + white - wash_hp_prev);
+            wash_hp_prev = white;
+            wash_lp += wash_lp_a * (wash_hp_out - wash_lp);
+            wash_out = wash_lp * w_env * 0.22;
+        }
+
+        left[i] = kick_out + snare_out + tom_l + hat_l + wash_out;
+        right[i] = kick_out + snare_out + tom_r + hat_r - wash_out * 0.85;
     }
 
     StereoBuffer::from_channels(sample_rate, left, right)
@@ -1812,7 +2233,16 @@ fn render_spectral_stretch(
     let fft_size = if sample_rate <= 24000 { 1024usize } else { 2048usize };
     let hop = fft_size / 4;
     if src.len() < fft_size {
-        return render_varispeed(src, target_frames, sample_rate, 1.0, 0.0, false);
+        return render_varispeed(
+            src,
+            &Arrangement::default(),
+            target_frames,
+            sample_rate,
+            sample_rate as f32 * 0.5,
+            1.0,
+            0.0,
+            false,
+        );
     }
 
     let fft = planner.plan_fft_forward(fft_size);
@@ -1984,7 +2414,8 @@ fn render_modal_resonator(
     let base_decay = decay_secs.clamp(0.14, 1.85);
     let bright = brightness.clamp(0.20, 0.85);
     let detune_ratio = 2.0f32.powf(detune_cents.clamp(1.0, 16.0) / 1200.0);
-    let chord_frames = ((beat_samples * arrangement.beats_per_chord.clamp(2.0, 8.0)).round() as usize).max(1024);
+    let bar_frames = ((beat_samples * 4.0).round() as usize).max(1024);
+    let total_bars = (target_frames / bar_frames).max(1);
 
     // Chord tone degree offsets (root, 3rd, 5th, 7th, 9th, octaves)
     let mode_degrees = [0i32, 2, 4, 6, 7, 9, 11, 14, 16, 18];
@@ -2001,7 +2432,7 @@ fn render_modal_resonator(
         midi_to_hz(midi).clamp(175.0, sr * 0.34)
     };
 
-    let init_chord = arrangement.chord_degree_at(0) as i32;
+    let init_chord = arrangement.chord_degree_for_bar(0, total_bars) as i32;
     let mut modes = Vec::with_capacity(modes_count);
     for m in 0..modes_count {
         let freq = compute_mode_hz(init_chord, m);
@@ -2041,10 +2472,10 @@ fn render_modal_resonator(
     let mut last_bar = 0usize;
 
     for i in 0..target_frames {
-        let bar = i / chord_frames;
+        let bar = i / bar_frames;
         if bar != last_bar {
             last_bar = bar;
-            let chord_deg = arrangement.chord_degree_at(bar) as i32;
+            let chord_deg = arrangement.chord_degree_for_bar(bar, total_bars) as i32;
             for (m, md) in modes.iter_mut().enumerate() {
                 let freq = compute_mode_hz(chord_deg, m);
                 md.target_w_l = TAU * freq / sr;
@@ -2238,10 +2669,12 @@ fn render_sub_harmonic_pulse(
     let rel_scale = scale_mode.relative_intervals(&track.meta.dominant_scale, track.meta.key_root);
     let oct_midi = (octave.clamp(1, 2) as i32 + 1) * 12 + (track.meta.key_root as i32);
 
-    let prog_len = arrangement.chord_progression.len().max(1);
-    let notes_hz: Vec<f32> = (0..prog_len)
-        .map(|i| {
-            let deg = arrangement.chord_degree_at(i) as i32;
+    let sr = sample_rate as f32;
+    let bar_frames = ((beat_samples * 4.0).round() as usize).max(1024);
+    let total_bars = (target_frames / bar_frames).max(1);
+    let notes_hz: Vec<f32> = (0..total_bars)
+        .map(|b| {
+            let deg = arrangement.chord_degree_for_bar(b, total_bars) as i32;
             let semi = Arrangement::degree_to_semitones(&rel_scale, deg);
             let mut midi = (oct_midi + semi) as f32 + global_transpose_st;
             while midi < 30.0 {
@@ -2253,9 +2686,6 @@ fn render_sub_harmonic_pulse(
             midi_to_hz(midi)
         })
         .collect();
-
-    let sr = sample_rate as f32;
-    let bar_samples = (beat_samples * arrangement.beats_per_chord.clamp(2.0, 8.0)).max(1024.0);
     let glide_coeff = (-1.0 / ((glide_ms.clamp(6.0, 180.0) * 0.001) * sr)).exp();
     let atk = (-1.0 / (0.008 * sr)).exp();
     let rel = (-1.0 / ((if follow_transients { 0.11 } else { 0.24 }) * sr)).exp();
@@ -2286,7 +2716,7 @@ fn render_sub_harmonic_pulse(
         };
         slow_env = slow_a * slow_env + (1.0 - slow_a) * x;
 
-        let bar = ((i as f32 / bar_samples).floor() as usize) % notes_hz.len();
+        let bar = (i / bar_frames).min(notes_hz.len().saturating_sub(1));
         cur_hz = glide_coeff * cur_hz + (1.0 - glide_coeff) * notes_hz[bar];
 
         phase1 = (phase1 + cur_hz / sr).fract();

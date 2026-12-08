@@ -1,15 +1,15 @@
 name = "full_horizon_anthem"
 description = "Full 5-voice cohesive evolving song: polyphonic warm keys lead, parsimonious voice-led chord pad, walking melodic bass, melody-locked organic groove, and harmonic source-DNA atmosphere in build-and-return form"
-spawn_weight = 2.6
+spawn_weight = 2.8
 tags = ["full-song", "melodic", "lush", "warm", "evolving", "cohesive"]
-preferred_scale = "dorian"
-tempo_mult_choices = [0.875, 1.0, 1.125]
+preferred_scale = "source_detected"
+tempo_mult_choices = [1.0]
 
 [arrangement]
 chord_progression = [0, 5, 2, 6]
 beats_per_chord = 4.0
 form = "build_return"
-evolution_depth = 0.78
+evolution_depth = 0.85
 
 [[voices]]
 name = "rhodes_theme"
@@ -62,11 +62,11 @@ macro_curve = "steady"
 type = "chord_weaver"
 voicing_notes = 4
 octave = 0
-source_blend = 0.44
-warmth_hz = 1750.0
-detune_cents = 6.0
-swell_ms = 120.0
-pulse_depth = 0.14
+source_blend = 0.54
+warmth_hz = 1520.0
+detune_cents = 5.5
+swell_ms = 115.0
+pulse_depth = 0.24
 
 [[voices.chain]]
 type = "chorus_phaser"

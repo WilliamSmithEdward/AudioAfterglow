@@ -1,0 +1,167 @@
+name = "dreamy_chill_odyssey"
+description = "Full 5-voice cohesive 60s chill electronic song: 4-bar singing polyphonic Rhodes melody, chord-tracking modal harp shimmer, kick-locked warm walking bass, melody-locked organic tape drums, and tempo-synced source-DNA cloud unfolding across 8 song chapters"
+spawn_weight = 3.2
+tags = ["full-song", "dreamy", "chill", "melodic", "evolving", "cohesive"]
+preferred_scale = "source_detected"
+tempo_mult_choices = [1.0]
+
+[arrangement]
+chord_progression = [0, 5, 3, 4]
+beats_per_chord = 4.0
+form = "build_return"
+evolution_depth = 0.86
+
+[[voices]]
+name = "singing_rhodes_lead"
+role = "melody"
+source_id = 0
+stem = "harmonic"
+gain_db = -0.8
+pan = 0.08
+macro_curve = "steady"
+
+[voices.generator]
+type = "melodic_motif"
+steps = 16
+density = 0.50
+octave = 0
+motif_seed = 7731
+source_timbre_blend = 0.52
+note_decay_secs = 0.52
+tone_hz = 1580.0
+glide_ms = 4.5
+
+[[voices.chain]]
+type = "tempo_delay"
+delay_beats_l = 0.5
+delay_beats_r = 0.75
+feedback = 0.30
+damping_hz = 3400.0
+ping_pong = true
+mix = 0.22
+
+[[voices.chain]]
+type = "tape_warmth"
+drive = 1.15
+wow_hz = 0.32
+wow_depth_ms = 0.42
+flutter_hz = 5.4
+flutter_depth_ms = 0.07
+hf_rolloff_hz = 8800.0
+asymmetry = 0.03
+
+[[voices]]
+name = "shimmering_modal_harp"
+role = "harmony"
+source_id = 0
+stem = "harmonic"
+gain_db = 0.4
+pan = -0.18
+macro_curve = "steady"
+
+[voices.generator]
+type = "modal_resonator"
+num_modes = 7
+base_octave = 0
+decay_secs = 0.92
+brightness = 0.48
+strike_drive = 1.18
+detune_cents = 5.5
+dry_exciter_mix = 0.0
+
+[[voices.chain]]
+type = "chorus_phaser"
+rate_hz = 0.34
+depth_ms = 2.6
+feedback = 0.10
+mix = 0.28
+
+[[voices]]
+name = "locked_warm_bass"
+role = "bass"
+source_id = 0
+stem = "full"
+gain_db = -0.8
+pan = 0.0
+macro_curve = "steady"
+
+[voices.generator]
+type = "bass_groove"
+octave = 2
+pattern_seed = 3190
+cutoff_hz = 250.0
+decay_secs = 0.34
+melodic_walk = 0.42
+warmth = 1.24
+
+[[voices]]
+name = "cohesive_tape_drums"
+role = "rhythm"
+source_id = 0
+stem = "percussive"
+gain_db = -1.2
+pan = 0.0
+macro_curve = "steady"
+
+[voices.generator]
+type = "beat_slicer"
+steps = 16
+subdivision_beats = 0.25
+euclidean_pulses = 8
+pattern_seed = 4408
+reverse_chance = 0.08
+pitch_jitter_semitones = 0.0
+slice_fade_ms = 14.0
+stutter_chance = 0.08
+
+[[voices.chain]]
+type = "tape_warmth"
+drive = 1.16
+wow_hz = 0.25
+wow_depth_ms = 0.18
+flutter_hz = 4.8
+flutter_depth_ms = 0.05
+hf_rolloff_hz = 7000.0
+asymmetry = 0.02
+
+[[voices]]
+name = "dreamy_dna_horizon"
+role = "atmosphere"
+source_id = 0
+stem = "harmonic"
+gain_db = -1.4
+pan = 0.14
+macro_curve = "steady"
+
+[voices.generator]
+type = "direct_varispeed"
+rate = 1.0
+offset_beats = 0.0
+reverse = false
+
+[[voices.chain]]
+type = "tape_warmth"
+drive = 1.18
+wow_hz = 0.36
+wow_depth_ms = 0.55
+flutter_hz = 5.6
+flutter_depth_ms = 0.09
+hf_rolloff_hz = 6200.0
+asymmetry = 0.03
+
+[[master_chain]]
+type = "tape_warmth"
+drive = 1.14
+wow_hz = 0.24
+wow_depth_ms = 0.32
+flutter_hz = 4.8
+flutter_depth_ms = 0.06
+hf_rolloff_hz = 12800.0
+asymmetry = 0.02
+
+[[master_chain]]
+type = "stereo_sculpt"
+width = 1.16
+pan = 0.0
+haas_ms = 0.6
+mono_bass_hz = 145.0

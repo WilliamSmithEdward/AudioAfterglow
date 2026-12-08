@@ -2,7 +2,10 @@ use crate::analyze::compute_hpss_stems;
 use crate::effects::apply_effect;
 use crate::generators::render_generator;
 use afterglow_core::audio::db_to_lin;
-use afterglow_core::{DeterministicRng, Genome, SourceBank, SourceStems, StereoBuffer, VoiceRole};
+use afterglow_core::{
+    DeterministicRng, Genome, SharedGroove, SongChapter, SourceBank, SourceStems, StereoBuffer,
+    VoiceRole,
+};
 use rustfft::FftPlanner;
 use std::f32::consts::{PI, TAU};
 
@@ -243,6 +246,74 @@ fn apply_mono_bass_maker(buf: &mut StereoBuffer, cutoff_hz: f32) {
     }
 }
 
+/// Shared warm analog studio room send (high-passed at 280 Hz so sub-bass & kick stay laser-tight
+/// while melody, chords, brushed snare, and source DNA all sit inside ONE cohesive acoustic space!).
+fn apply_shared_studio_room(buf: &mut StereoBuffer, mix: f32) {
+    let n = buf.len();
+    if n < 256 || mix <= 0.001 {
+        return;
+    }
+    let sr = buf.sample_rate as f32;
+    let d_lens = [
+        ((0.0297 * sr) as usize).max(64),
+        ((0.0371 * sr) as usize).max(79),
+        ((0.0439 * sr) as usize).max(97),
+        ((0.0533 * sr) as usize).max(113),
+    ];
+    let mut lines: [Vec<f32>; 4] = [
+        vec![0.0; d_lens[0]],
+        vec![0.0; d_lens[1]],
+        vec![0.0; d_lens[2]],
+        vec![0.0; d_lens[3]],
+    ];
+    let mut ptrs = [0usize; 4];
+    let mut damp = [0.0f32; 4];
+    let damp_a = 1.0 - (-TAU * 4200.0_f32.min(sr * 0.40) / sr).exp();
+    let hp_a = (-TAU * 280.0 / sr).exp();
+    let mut hp_pl = 0.0f32;
+    let mut hp_pr = 0.0f32;
+    let mut hp_ol = 0.0f32;
+    let mut hp_or = 0.0f32;
+    let fb = 0.56f32;
+    let m = mix.clamp(0.0, 0.28);
+
+    for i in 0..n {
+        let in_l = buf.left[i];
+        let in_r = buf.right[i];
+        hp_ol = hp_a * (hp_ol + in_l - hp_pl);
+        hp_or = hp_a * (hp_or + in_r - hp_pr);
+        hp_pl = in_l;
+        hp_pr = in_r;
+
+        let mut r = [0.0f32; 4];
+        for c in 0..4 {
+            let v = lines[c][ptrs[c]];
+            damp[c] += damp_a * (v - damp[c]);
+            r[c] = damp[c];
+        }
+        // Hadamard 4x4 orthogonal mixing matrix for silky, non-metallic studio room diffusion
+        let s0 = 0.5 * (r[0] + r[1] + r[2] + r[3]);
+        let s1 = 0.5 * (r[0] - r[1] + r[2] - r[3]);
+        let s2 = 0.5 * (r[0] + r[1] - r[2] - r[3]);
+        let s3 = 0.5 * (r[0] - r[1] - r[2] + r[3]);
+
+        let inj = [hp_ol * 0.45, hp_or * 0.45, (hp_ol - hp_or) * 0.30, (hp_ol + hp_or) * 0.30];
+        let next = [s0 * fb + inj[0], s1 * fb + inj[1], s2 * fb + inj[2], s3 * fb + inj[3]];
+        for c in 0..4 {
+            lines[c][ptrs[c]] = next[c];
+            ptrs[c] += 1;
+            if ptrs[c] >= d_lens[c] {
+                ptrs[c] = 0;
+            }
+        }
+
+        let wet_l = (r[0] + r[2] * 0.75 + r[3] * 0.45) * 0.55;
+        let wet_r = (r[1] - r[2] * 0.75 + r[3] * 0.45) * 0.55;
+        buf.left[i] = in_l * (1.0 - m * 0.25) + wet_l * m;
+        buf.right[i] = in_r * (1.0 - m * 0.25) + wet_r * m;
+    }
+}
+
 /// Master bus studio polish:
 /// 1. Sub-sonic rumble HPF (30 Hz)
 /// 2. Elliptical Mid/Side mono-bass below 140 Hz (mono-compatible punchy low end)
@@ -359,14 +430,12 @@ pub fn render_genome(
 
     let eff_bpm = (primary.meta.bpm * genome.tempo_mult).clamp(50.0, 210.0);
     let beat_samples = ((60.0 / eff_bpm) * sample_rate as f32).max(64.0);
-    let bar_frames =
-        ((beat_samples * genome.arrangement.beats_per_chord.clamp(2.0, 8.0)).round() as usize)
-            .max(1024);
+    // Universal 4/4 bar grid shared 1:1 across every voice & the 8-chapter SongTimeline!
+    let bar_frames = ((beat_samples * 4.0).round() as usize).max(1024);
     let total_bars = (target_frames / bar_frames).max(1);
-    let bars_per_sec = genome.arrangement.bars_per_macro_section(total_bars);
-    let section_frames = (bar_frames * bars_per_sec).max(1024);
+    let groove = SharedGroove::from_seed(genome.master_seed);
 
-    // Step 1: Render every parallel voice deterministically with role frequency carving & perceptual leveling.
+    // Step 1: Render every parallel voice deterministically with unified groove, role carving & leveling.
     let mut voice_buffers: Vec<StereoBuffer> = Vec::with_capacity(genome.voices.len());
     for (v_idx, voice) in genome.voices.iter().enumerate() {
         let mut v_rng = DeterministicRng::from_seed(
@@ -387,6 +456,7 @@ pub fn render_genome(
             genome.pitch_transpose_semitones,
             genome.scale_mode,
             &genome.arrangement,
+            &groove,
             &mut v_rng,
             &mut ctx.planner,
         );
@@ -412,11 +482,11 @@ pub fn render_genome(
         let p_level = perceptual_voice_level(&vbuf);
         if p_level > 1e-5 {
             let role_target = match role {
-                VoiceRole::Melody => 0.155,
-                VoiceRole::Harmony => 0.215,
+                VoiceRole::Melody => 0.165,
+                VoiceRole::Harmony => 0.195,
                 VoiceRole::Bass => 0.175,
-                VoiceRole::Rhythm => 0.165,
-                VoiceRole::Atmosphere => 0.155,
+                VoiceRole::Rhythm => 0.160,
+                VoiceRole::Atmosphere => 0.165,
             };
             let gain = (role_target / p_level).clamp(0.15, 4.5);
             for i in 0..vbuf.len() {
@@ -452,16 +522,19 @@ pub fn render_genome(
         })
         .collect();
 
-    // Step 3: Mix voices with coordinated PhraseForm song-arc entrances, sidechain ducking & panning.
+    // Step 3: Mix voices with coordinated 8-chapter SongChapter staging, groove-glue ducking & panning.
     let mut master = StereoBuffer::silence(sample_rate, target_frames);
     let voice_headroom = 1.0 / (genome.voices.len() as f32).sqrt();
-    // Smooth 260 ms musical section-transition swell so bass/groove/chorus entrances feel organic!
-    let sec_smooth_a = (-1.0 / (0.26 * sr_f)).exp();
+    // Silky 420 ms musical chapter-transition crossfade so drops, builds & breakdowns feel studio-mixed!
+    let sec_smooth_a = (-1.0 / (0.42 * sr_f)).exp();
+    let rhythm_idx = genome
+        .voices
+        .iter()
+        .position(|v| v.effective_role() == VoiceRole::Rhythm);
 
     for (v_idx, voice) in genome.voices.iter().enumerate() {
         let vb = &voice_buffers[v_idx];
         let role = voice.effective_role();
-        // Clamp per-voice gain offset tightly so no single foreground voice runs away!
         let max_db = if role == VoiceRole::Melody { 0.0 } else { 1.5 };
         let base_gain = db_to_lin(voice.gain_db.clamp(-7.5, max_db)) * voice_headroom;
         let pan_c = if role == VoiceRole::Bass {
@@ -473,29 +546,45 @@ pub fn render_genome(
         let gl = angle.cos() * 1.4142 * base_gain;
         let gr = angle.sin() * 1.4142 * base_gain;
 
-        let sc_src = voice
+        // Automatic subtle groove-glue breathing sidechain from Rhythm onto Harmony/Atmosphere!
+        let (sc_src, sc_depth) = if let Some(s) = voice
             .sidechain_from
-            .filter(|&s| s < voice_envs.len() && s != v_idx);
-        let sc_depth = voice.sidechain_depth.clamp(0.0, 0.65);
+            .filter(|&s| s < voice_envs.len() && s != v_idx)
+        {
+            (Some(s), voice.sidechain_depth.clamp(0.0, 0.55))
+        } else if matches!(role, VoiceRole::Harmony | VoiceRole::Atmosphere) {
+            if let Some(r_idx) = rhythm_idx.filter(|&r| r != v_idx) {
+                (Some(r_idx), 0.14)
+            } else {
+                (None, 0.0)
+            }
+        } else {
+            (None, 0.0)
+        };
 
         let inv_len = 1.0 / target_frames.max(1) as f32;
-        let mut sec_gain_cur = genome
-            .arrangement
-            .form
-            .section_role_gain(role, 0, genome.arrangement.evolution_depth);
+        let mut sec_gain_cur = genome.arrangement.form.chapter_role_gain(
+            role,
+            SongChapter::Intro,
+            genome.arrangement.evolution_depth,
+        );
 
         for i in 0..target_frames {
-            let section = (i / section_frames) % 4;
-            let sec_target = genome.arrangement.form.section_role_gain(
+            let bar_idx = i / bar_frames;
+            let chapter = genome.arrangement.chapter_at(bar_idx, total_bars);
+            let sec_target = genome.arrangement.form.chapter_role_gain(
                 role,
-                section,
+                chapter,
                 genome.arrangement.evolution_depth,
             );
             sec_gain_cur = sec_smooth_a * sec_gain_cur + (1.0 - sec_smooth_a) * sec_target;
 
-            let macro_g = voice.macro_curve.eval(i as f32 * inv_len);
+            // Keep MacroCurve musical on long 60s tracks (never silences a voice mid-chorus!)
+            let macro_raw = voice.macro_curve.eval(i as f32 * inv_len);
+            let macro_g = 0.68 + 0.32 * macro_raw;
+
             let duck = if let Some(src_idx) = sc_src {
-                let e = (voice_envs[src_idx][i] * 3.2).min(1.0);
+                let e = (voice_envs[src_idx][i] * 3.0).min(1.0);
                 1.0 - sc_depth * e
             } else {
                 1.0
@@ -506,7 +595,7 @@ pub fn render_genome(
         }
     }
 
-    // Step 4: Master bus glue chain.
+    // Step 4: Master bus glue chain + Shared Warm Studio Room Send (unifies all instruments into ONE space!).
     for fx in &genome.master_chain {
         apply_effect(
             &mut master,
@@ -518,10 +607,28 @@ pub fn render_genome(
             &mut ctx.planner,
         );
     }
+    apply_shared_studio_room(&mut master, 0.14);
 
-    // Step 5: Master studio polish (sub-rumble cleanup + automatic anti-mud balance) + transparent ceiling.
+    // Step 5: Master studio polish (sub-rumble cleanup + mono-bass + anti-mud + 1.64:1 bus glue) + graceful outro.
     apply_master_studio_polish(&mut master);
     master.normalize_and_soft_limit(0.92);
-    master.apply_edge_fades(22.0);
+    if total_bars >= 16 {
+        // Gentle 1.8s studio outro fade-out on long full-song renders so the ending feels finished!
+        let fade_out_frames = ((1.8 * sr_f) as usize).min(target_frames / 10);
+        let fade_in_frames = ((0.035 * sr_f) as usize).min(target_frames / 20);
+        for i in 0..fade_in_frames {
+            let g = 0.5 - 0.5 * (PI * i as f32 / fade_in_frames.max(1) as f32).cos();
+            master.left[i] *= g;
+            master.right[i] *= g;
+        }
+        let start = target_frames.saturating_sub(fade_out_frames);
+        for i in 0..fade_out_frames {
+            let g = 0.5 + 0.5 * (PI * i as f32 / fade_out_frames.max(1) as f32).cos();
+            master.left[start + i] *= g;
+            master.right[start + i] *= g;
+        }
+    } else {
+        master.apply_edge_fades(22.0);
+    }
     master
 }

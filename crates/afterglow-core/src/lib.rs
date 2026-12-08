@@ -16,7 +16,7 @@ pub use discovery::{
 pub use error::{CoreError, CoreResult};
 pub use genome::{
     Arrangement, EffectNode, FilterMode, GeneratorNode, Genome, MacroCurve, PhraseForm, ScaleMode,
-    StemKind, VoiceRole, VoiceSpec,
+    SharedGroove, SongChapter, StemKind, VoiceRole, VoiceSpec,
 };
 pub use metrics::{EvaluationResult, FeatureVector, GravityCoords, RejectReason, SanitizerReport};
 pub use plugin::MacroPlugin;
