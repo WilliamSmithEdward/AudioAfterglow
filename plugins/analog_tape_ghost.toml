@@ -1,0 +1,90 @@
+name = "analog_tape_ghost"
+description = "Warm varispeed harmonic drift paired with an iterative tape-degraded granular cloud and FDN space"
+spawn_weight = 1.2
+tags = ["warm", "tape", "ambient", "nostalgic"]
+preferred_scale = "source_detected"
+tempo_mult_choices = [0.5, 0.75, 0.875]
+
+[[voices]]
+name = "tape_bed"
+locked = false
+source_id = 0
+stem = "harmonic"
+gain_db = -1.5
+pan = -0.12
+sidechain_depth = 0.0
+macro_curve = "steady"
+
+[voices.generator]
+type = "spectral_stretch"
+stretch = 4.2
+phase_randomness = 0.82
+shimmer_octave_mix = 0.16
+bin_smear = 2
+offset_ratio = 0.2
+
+[[voices.chain]]
+type = "tape_warmth"
+drive = 1.85
+wow_hz = 0.42
+wow_depth_ms = 1.8
+flutter_hz = 6.5
+flutter_depth_ms = 0.45
+hf_rolloff_hz = 5400.0
+asymmetry = 0.08
+locked = false
+
+[[voices.chain]]
+type = "iterative_drift"
+iterations = 3
+smear = 0.48
+tape_drive = 1.55
+pitch_drift_cents = -8.0
+dna_reinject = 0.24
+locked = false
+
+[[voices]]
+name = "ghost_grains"
+locked = false
+source_id = 0
+stem = "full"
+gain_db = -2.5
+pan = 0.18
+sidechain_from = 0
+sidechain_depth = 0.22
+
+[voices.macro_curve.slow_breathe]
+cycles = 1.5
+depth = 0.38
+phase = 0.1
+
+[voices.generator]
+type = "granular_cloud"
+grain_ms = 155.0
+density_hz = 13.0
+scatter = 0.55
+pitch_semitones = -5.0
+harmonic_snap = true
+reverse_chance = 0.35
+stereo_spread = 0.75
+drift_speed = 0.35
+
+[[voices.chain]]
+type = "tempo_delay"
+delay_beats_l = 0.75
+delay_beats_r = 1.0
+feedback = 0.48
+damping_hz = 2800.0
+ping_pong = true
+mix = 0.36
+locked = false
+
+[[master_chain]]
+type = "fdn_reverb"
+room_size = 1.35
+decay = 0.68
+damping_hz = 4200.0
+shimmer_mix = 0.12
+modulation = 0.55
+mix = 0.34
+locked = false

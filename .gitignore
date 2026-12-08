@@ -1,0 +1,31 @@
+# Build artifacts
+/target/
+**/*.rs.bk
+
+# Private / local audio assets, renders, and evaluation runs
+local_assets/
+local_outputs/
+local_runs/
+local/
+
+# Audio media files (never commit copyrighted or generated raw audio)
+*.wav
+*.WAV
+*.flac
+*.FLAC
+*.mp3
+*.MP3
+*.aiff
+*.aif
+*.m4a
+*.ogg
+*.opus
+*.aac
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/

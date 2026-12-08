@@ -1,0 +1,96 @@
+name = "crystalline_modal_harp"
+description = "Percussive DNA exciting a scale-locked modal resonator harp over a slow harmonic shimmer bed"
+spawn_weight = 1.25
+tags = ["crystalline", "modal", "melodic", "ethereal"]
+preferred_scale = "source_detected"
+tempo_mult_choices = [0.75, 1.0, 1.25]
+
+[[voices]]
+name = "modal_harp"
+locked = false
+source_id = 0
+stem = "percussive"
+gain_db = 0.0
+pan = 0.08
+sidechain_depth = 0.0
+macro_curve = "steady"
+
+[voices.generator]
+type = "modal_resonator"
+num_modes = 8
+base_octave = 0
+decay_secs = 0.95
+brightness = 0.72
+strike_drive = 1.9
+detune_cents = 7.5
+dry_exciter_mix = 0.12
+
+[[voices.chain]]
+type = "tempo_delay"
+delay_beats_l = 0.375
+delay_beats_r = 0.75
+feedback = 0.45
+damping_hz = 4400.0
+ping_pong = true
+mix = 0.35
+locked = false
+
+[[voices]]
+name = "harmonic_halo"
+locked = false
+source_id = 0
+stem = "harmonic"
+gain_db = -3.0
+pan = -0.10
+sidechain_from = 0
+sidechain_depth = 0.32
+
+[voices.macro_curve.slow_breathe]
+cycles = 1.0
+depth = 0.35
+phase = 0.25
+
+[voices.generator]
+type = "spectral_stretch"
+stretch = 5.0
+phase_randomness = 0.88
+shimmer_octave_mix = 0.28
+bin_smear = 2
+offset_ratio = 0.35
+
+[[voices.chain]]
+type = "svf_filter"
+mode = "low_pass"
+cutoff_hz = 2600.0
+resonance = 0.24
+lfo_rate_beats = 8.0
+lfo_depth = 0.65
+env_follow = 0.2
+locked = false
+
+[[voices]]
+name = "sub_anchor"
+locked = false
+source_id = 0
+stem = "full"
+gain_db = -4.5
+pan = 0.0
+sidechain_depth = 0.0
+macro_curve = "steady"
+
+[voices.generator]
+type = "sub_harmonic_pulse"
+octave = 2
+follow_transients = true
+drive = 1.4
+cutoff_hz = 155.0
+glide_ms = 55.0
+fifth_mix = 0.18
+
+[[master_chain]]
+type = "stereo_sculpt"
+width = 1.25
+pan = 0.0
+haas_ms = 2.0
+mono_bass_hz = 135.0
+locked = false

@@ -1,0 +1,14 @@
+[package]
+name = "afterglow-dsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+afterglow-core.workspace = true
+blake3.workspace = true
+hound.workspace = true
+rayon.workspace = true
+rustfft.workspace = true
+symphonia.workspace = true
+thiserror.workspace = true

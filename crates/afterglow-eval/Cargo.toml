@@ -1,0 +1,12 @@
+[package]
+name = "afterglow-eval"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+afterglow-core.workspace = true
+afterglow-gpu.workspace = true
+rayon.workspace = true
+rustfft.workspace = true
+serde.workspace = true

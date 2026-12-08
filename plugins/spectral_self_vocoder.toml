@@ -1,0 +1,82 @@
+name = "spectral_self_vocoder"
+description = "Self-DNA spectral cross-synthesis imprinting offset rhythmic envelopes onto stretched harmonic bodies"
+spawn_weight = 1.15
+tags = ["vocoder", "experimental", "hybrid", "alien"]
+preferred_scale = "source_detected"
+tempo_mult_choices = [0.75, 1.0, 1.25]
+
+[[voices]]
+name = "self_vocoder"
+locked = false
+source_id = 0
+stem = "percussive"
+gain_db = 0.0
+pan = 0.0
+sidechain_depth = 0.0
+macro_curve = "steady"
+
+[voices.generator]
+type = "spectral_vocoder"
+carrier_source_id = 0
+carrier_stem = "harmonic"
+carrier_offset_beats = 5.5
+carrier_rate = 0.75
+bands = 20
+env_smooth_ms = 34.0
+
+[[voices.chain]]
+type = "chorus_phaser"
+rate_hz = 0.55
+depth_ms = 3.8
+feedback = 0.25
+mix = 0.38
+locked = false
+
+[[voices.chain]]
+type = "tempo_delay"
+delay_beats_l = 0.5
+delay_beats_r = 0.75
+feedback = 0.44
+damping_hz = 3800.0
+ping_pong = true
+mix = 0.32
+locked = false
+
+[[voices]]
+name = "comb_shadow"
+locked = false
+source_id = 0
+stem = "full"
+gain_db = -3.8
+pan = -0.18
+sidechain_from = 0
+sidechain_depth = 0.35
+
+[voices.macro_curve.drop_and_return]
+dip_pos = 0.55
+dip_depth = 0.42
+
+[voices.generator]
+type = "direct_varispeed"
+rate = 0.5
+offset_beats = 2.0
+reverse = false
+
+[[voices.chain]]
+type = "tuned_comb"
+pitch_offset_semitones = 0.0
+feedback = 0.54
+damping_hz = 2600.0
+mix = 0.38
+locked = false
+
+[[master_chain]]
+type = "tape_warmth"
+drive = 1.45
+wow_hz = 0.32
+wow_depth_ms = 0.85
+flutter_hz = 5.5
+flutter_depth_ms = 0.25
+hf_rolloff_hz = 8800.0
+asymmetry = 0.05
+locked = false

@@ -1,0 +1,20 @@
+[package]
+name = "afterglow-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "afterglow"
+path = "src/main.rs"
+
+[dependencies]
+afterglow-core.workspace = true
+afterglow-dsp.workspace = true
+afterglow-eval.workspace = true
+afterglow-fuzz.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true

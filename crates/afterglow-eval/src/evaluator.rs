@@ -1,0 +1,754 @@
+use crate::reference::SourceReference;
+use afterglow_core::audio::lin_to_db;
+use afterglow_core::{
+    EvaluationResult, FeatureVector, GravityCoords, RejectReason, SanitizerReport, StereoBuffer,
+    TasteProfile,
+};
+use afterglow_gpu::{GpuEvaluator, GpuFrameStats, GPU_FFT_SIZE};
+use rayon::prelude::*;
+use rustfft::{num_complex::Complex, FftPlanner};
+use std::f32::consts::TAU;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComputeBackend {
+    Auto,
+    Cpu,
+    Gpu,
+}
+
+pub struct BatchEvaluator {
+    gpu: Option<GpuEvaluator>,
+    backend_label: String,
+    hop_size: usize,
+    min_gpu_batch: usize,
+}
+
+impl BatchEvaluator {
+    pub fn new(requested: ComputeBackend) -> Self {
+        let min_gpu_batch = match requested {
+            ComputeBackend::Gpu => 4,
+            ComputeBackend::Auto => 512,
+            ComputeBackend::Cpu => usize::MAX,
+        };
+        match requested {
+            ComputeBackend::Cpu => Self {
+                gpu: None,
+                backend_label: format!("CPU Rayon ({} threads)", rayon::current_num_threads()),
+                hop_size: 512,
+                min_gpu_batch,
+            },
+            ComputeBackend::Auto | ComputeBackend::Gpu => match GpuEvaluator::try_new() {
+                Ok(gpu) => {
+                    let info = gpu.adapter_info();
+                    Self {
+                        gpu: Some(gpu),
+                        backend_label: format!(
+                            "Hybrid CPU ({} threads) + GPU [{}]",
+                            rayon::current_num_threads(),
+                            info
+                        ),
+                        hop_size: 512,
+                        min_gpu_batch,
+                    }
+                }
+                Err(err) => Self {
+                    gpu: None,
+                    backend_label: format!(
+                        "CPU Rayon ({} threads; GPU fallback: {})",
+                        rayon::current_num_threads(),
+                        err
+                    ),
+                    hop_size: 512,
+                    min_gpu_batch,
+                },
+            },
+        }
+    }
+
+    pub fn backend_label(&self) -> &str {
+        &self.backend_label
+    }
+
+    pub fn has_gpu(&self) -> bool {
+        self.gpu.is_some()
+    }
+
+    /// Evaluate a batch of rendered candidates in parallel (using Metal/WebGPU compute shaders
+    /// for batched STFT spectral analysis when GPU is enabled and batch size warrants dispatch).
+    pub fn evaluate_batch(
+        &self,
+        buffers: &[StereoBuffer],
+        reference: &SourceReference,
+        taste: &TasteProfile,
+    ) -> Vec<EvaluationResult> {
+        if buffers.is_empty() {
+            return Vec::new();
+        }
+
+        let same_shape = buffers.iter().all(|b| {
+            b.len() == buffers[0].len()
+                && b.sample_rate == buffers[0].sample_rate
+                && b.len() >= GPU_FFT_SIZE
+        });
+
+        // Dispatch batched STFT + chroma + ear-sanitizer spectral pass to GPU if available.
+        if let (Some(gpu), true) = (&self.gpu, same_shape && buffers.len() >= self.min_gpu_batch) {
+            let samples_per_cand = buffers[0].len();
+            let sr = buffers[0].sample_rate;
+            let mut packed_mono = vec![0.0f32; buffers.len() * samples_per_cand];
+            packed_mono
+                .par_chunks_mut(samples_per_cand)
+                .enumerate()
+                .for_each(|(idx, dst)| {
+                    let b = &buffers[idx];
+                    for i in 0..samples_per_cand {
+                        let l = if b.left[i].is_finite() { b.left[i] } else { 0.0 };
+                        let r = if b.right[i].is_finite() { b.right[i] } else { 0.0 };
+                        dst[i] = 0.5 * (l + r);
+                    }
+                });
+
+            if let Ok((frames_per_cand, all_stats)) = gpu.evaluate_batch_stft(
+                &packed_mono,
+                buffers.len(),
+                samples_per_cand,
+                self.hop_size,
+                sr,
+            ) {
+                return buffers
+                    .par_iter()
+                    .enumerate()
+                    .map(|(i, buf)| {
+                        let start = i * frames_per_cand;
+                        let frame_slice = &all_stats[start..start + frames_per_cand];
+                        reduce_and_score(buf, frame_slice, self.hop_size, reference, taste)
+                    })
+                    .collect();
+            }
+        }
+
+        // Pure CPU Rayon path with thread-local reusable FFT planners.
+        buffers
+            .par_iter()
+            .map_init(
+                || {
+                    let mut planner = FftPlanner::<f32>::new();
+                    let fft = planner.plan_fft_forward(GPU_FFT_SIZE);
+                    let window: Vec<f32> = (0..GPU_FFT_SIZE)
+                        .map(|i| 0.5 - 0.5 * (TAU * i as f32 / GPU_FFT_SIZE as f32).cos())
+                        .collect();
+                    let work = vec![Complex::new(0.0f32, 0.0f32); GPU_FFT_SIZE];
+                    (fft, window, work)
+                },
+                |(fft, window, work), buf| {
+                    let stats = cpu_compute_frame_stats(buf, self.hop_size, fft.as_ref(), window, work);
+                    reduce_and_score(buf, &stats, self.hop_size, reference, taste)
+                },
+            )
+            .collect()
+    }
+
+    pub fn evaluate_one(
+        &self,
+        buf: &StereoBuffer,
+        reference: &SourceReference,
+        taste: &TasteProfile,
+    ) -> EvaluationResult {
+        let mut planner = FftPlanner::<f32>::new();
+        let fft = planner.plan_fft_forward(GPU_FFT_SIZE);
+        let window: Vec<f32> = (0..GPU_FFT_SIZE)
+            .map(|i| 0.5 - 0.5 * (TAU * i as f32 / GPU_FFT_SIZE as f32).cos())
+            .collect();
+        let mut work = vec![Complex::new(0.0f32, 0.0f32); GPU_FFT_SIZE];
+        let stats = cpu_compute_frame_stats(buf, self.hop_size, fft.as_ref(), &window, &mut work);
+        reduce_and_score(buf, &stats, self.hop_size, reference, taste)
+    }
+}
+
+/// CPU twin of `batch_stft.wgsl` ensuring numerical parity between CPU and GPU backends.
+fn cpu_compute_frame_stats(
+    buf: &StereoBuffer,
+    hop_size: usize,
+    fft: &dyn rustfft::Fft<f32>,
+    window: &[f32],
+    work: &mut [Complex<f32>],
+) -> Vec<GpuFrameStats> {
+    if buf.len() < GPU_FFT_SIZE {
+        return Vec::new();
+    }
+    let frames = (buf.len() - GPU_FFT_SIZE) / hop_size + 1;
+    let bin_hz = buf.sample_rate as f32 / GPU_FFT_SIZE as f32;
+    let mut out = Vec::with_capacity(frames);
+    let mut mags = [0.0f32; 256];
+
+    for f in 0..frames {
+        let start = f * hop_size;
+        for i in 0..GPU_FFT_SIZE {
+            let l = buf.left[start + i];
+            let r = buf.right[start + i];
+            let m = if l.is_finite() && r.is_finite() {
+                0.5 * (l + r)
+            } else {
+                0.0
+            };
+            work[i] = Complex::new(m * window[i], 0.0);
+        }
+        fft.process(work);
+        for k in 0..256 {
+            mags[k] = (work[k].re * work[k].re + work[k].im * work[k].im).sqrt();
+        }
+
+        let mut st = GpuFrameStats::default();
+        let mut low_slope_e = 0.0f32;
+        let mut high_slope_e = 0.0f32;
+        let mut max_screech = 0.0f32;
+
+        for k in 1..256 {
+            let m = mags[k];
+            let e = m * m;
+            let hz = k as f32 * bin_hz;
+
+            st.sum_mag += m;
+            st.weighted_freq += m * hz;
+            st.sum_log_mag += m.max(1e-7).ln();
+            st.sum_energy += e;
+
+            if hz < 80.0 {
+                st.band_sub += e;
+            } else if hz < 300.0 {
+                st.band_low += e;
+            } else if hz < 1500.0 {
+                st.band_mid += e;
+            } else if hz < 5000.0 {
+                st.band_presence += e;
+            } else {
+                st.band_air += e;
+            }
+
+            if (2200.0..=6000.0).contains(&hz) {
+                st.fatigue_energy += e;
+            }
+            if (100.0..=600.0).contains(&hz) {
+                low_slope_e += e;
+            }
+            if (1600.0..=6400.0).contains(&hz) {
+                high_slope_e += e;
+            }
+            if (120.0..=4000.0).contains(&hz) {
+                st.onset_energy += m;
+            }
+
+            if (2..254).contains(&k) {
+                let nb = 0.25 * (mags[k - 2] + mags[k - 1] + mags[k + 1] + mags[k + 2]);
+                if m > mags[k - 1] && m > mags[k + 1] && m > nb * 2.05 {
+                    st.harmonic_peak_energy += e;
+                }
+                if (1100.0..=9500.0).contains(&hz) && m > 0.15 {
+                    let ratio = m / nb.max(1e-4);
+                    if ratio > max_screech {
+                        max_screech = ratio;
+                    }
+                }
+            }
+
+            if (65.0..=4200.0).contains(&hz) {
+                let midi = 69.0 + 12.0 * (hz / 440.0).log2();
+                let pc = (midi.round() as i32).rem_euclid(12) as usize;
+                st.chroma[pc] += m;
+            }
+        }
+
+        let target_e = st.sum_energy * 0.85;
+        let mut acc_e = 0.0f32;
+        st.rolloff_freq = buf.sample_rate as f32 * 0.45;
+        for k in 1..256 {
+            acc_e += mags[k] * mags[k];
+            if acc_e >= target_e {
+                st.rolloff_freq = k as f32 * bin_hz;
+                break;
+            }
+        }
+
+        st.screech_ratio_db = if max_screech > 1.0 {
+            20.0 * max_screech.log10()
+        } else {
+            0.0
+        };
+        st.slope_val = (10.0 * (high_slope_e.max(1e-9) / low_slope_e.max(1e-9)).log10()) / 3.5;
+        out.push(st);
+    }
+
+    out
+}
+
+/// Time-domain stereo/dynamics extraction + spectral frame reduction + ear sanitizers + gravity scoring.
+fn reduce_and_score(
+    buf: &StereoBuffer,
+    frames: &[GpuFrameStats],
+    hop_size: usize,
+    reference: &SourceReference,
+    taste: &TasteProfile,
+) -> EvaluationResult {
+    let mut reasons = Vec::new();
+    let n = buf.len();
+    if n == 0 || buf.has_non_finite() {
+        reasons.push(RejectReason::NonFiniteSamples);
+        return rejected_result(reasons);
+    }
+
+    // Time-domain stats: RMS, peak, DC, clipping, stereo width & correlation, short-block dynamic spread.
+    let mut sum_l = 0.0f64;
+    let mut sum_r = 0.0f64;
+    let mut sq_l = 0.0f64;
+    let mut sq_r = 0.0f64;
+    let mut cross_lr = 0.0f64;
+    let mut sq_mid = 0.0f64;
+    let mut sq_side = 0.0f64;
+    let mut peak = 0.0f32;
+    let mut clipped = 0usize;
+
+    for i in 0..n {
+        let l = buf.left[i];
+        let r = buf.right[i];
+        let a = l.abs().max(r.abs());
+        if a > peak {
+            peak = a;
+        }
+        if a > 0.992 {
+            clipped += 1;
+        }
+        sum_l += l as f64;
+        sum_r += r as f64;
+        sq_l += (l as f64) * (l as f64);
+        sq_r += (r as f64) * (r as f64);
+        cross_lr += (l as f64) * (r as f64);
+        let mid = 0.5 * (l + r) as f64;
+        let side = 0.5 * (l - r) as f64;
+        sq_mid += mid * mid;
+        sq_side += side * side;
+    }
+
+    let dc_l = (sum_l / n as f64).abs() as f32;
+    let dc_r = (sum_r / n as f64).abs() as f32;
+    let rms = ((sq_l + sq_r) / (2.0 * n as f64)).sqrt() as f32;
+    let rms_db = lin_to_db(rms);
+    let peak_db = lin_to_db(peak);
+    let crest_db = (peak_db - rms_db).max(0.0);
+    let clip_ratio = clipped as f32 / n as f32;
+
+    let corr_denom = (sq_l * sq_r).sqrt().max(1e-12);
+    let stereo_corr = (cross_lr / corr_denom).clamp(-1.0, 1.0) as f32;
+    let stereo_width = (sq_side.sqrt() / (sq_mid.sqrt() + sq_side.sqrt()).max(1e-9)) as f32;
+
+    // 100ms block RMS for dynamic spread & macro phrase evolution.
+    let block = (buf.sample_rate as usize / 10).max(128);
+    let mut block_dbs = Vec::new();
+    let mut idx = 0;
+    while idx + block <= n {
+        let mut s = 0.0f64;
+        for i in idx..idx + block {
+            s += (buf.left[i] as f64).powi(2) + (buf.right[i] as f64).powi(2);
+        }
+        let b_rms = (s / (2.0 * block as f64)).sqrt() as f32;
+        if b_rms > 1e-5 {
+            block_dbs.push(lin_to_db(b_rms));
+        }
+        idx += block;
+    }
+    let dynamic_spread_db = if block_dbs.len() >= 4 {
+        block_dbs.sort_by(|a, b| a.total_cmp(b));
+        let p15 = block_dbs[block_dbs.len() * 15 / 100];
+        let p85 = block_dbs[block_dbs.len() * 85 / 100];
+        (p85 - p15).max(0.0)
+    } else {
+        0.0
+    };
+
+    // Reduce per-frame spectral stats.
+    let nf = frames.len().max(1) as f32;
+    let mut centroid_acc = 0.0f32;
+    let mut rolloff_acc = 0.0f32;
+    let mut flatness_acc = 0.0f32;
+    let mut slope_acc = 0.0f32;
+    let mut bands_acc = [0.0f64; 5];
+    let mut total_e_acc = 0.0f64;
+    let mut fatigue_e_acc = 0.0f64;
+    let mut harm_e_acc = 0.0f64;
+    let mut chroma_acc = [0.0f64; 12];
+    let mut screech_vals = Vec::with_capacity(frames.len());
+    let mut onset_env = Vec::with_capacity(frames.len());
+
+    // Track first-half vs second-half spectral profile for macro evolution.
+    let mid_f = frames.len() / 2;
+    let mut half1_bands = [0.0f64; 5];
+    let mut half2_bands = [0.0f64; 5];
+    let mut prev_onset = 0.0f32;
+    let mut flux_acc = 0.0f32;
+
+    for (fi, st) in frames.iter().enumerate() {
+        let sm = st.sum_mag.max(1e-7);
+        centroid_acc += st.weighted_freq / sm;
+        rolloff_acc += st.rolloff_freq;
+        let geom = (st.sum_log_mag / 255.0).exp();
+        let arith = (sm / 255.0).max(1e-7);
+        flatness_acc += (geom / arith).clamp(0.0, 1.0);
+        slope_acc += st.slope_val;
+
+        bands_acc[0] += st.band_sub as f64;
+        bands_acc[1] += st.band_low as f64;
+        bands_acc[2] += st.band_mid as f64;
+        bands_acc[3] += st.band_presence as f64;
+        bands_acc[4] += st.band_air as f64;
+
+        let target_half = if fi < mid_f {
+            &mut half1_bands
+        } else {
+            &mut half2_bands
+        };
+        target_half[0] += st.band_sub as f64;
+        target_half[1] += st.band_low as f64;
+        target_half[2] += st.band_mid as f64;
+        target_half[3] += st.band_presence as f64;
+        target_half[4] += st.band_air as f64;
+
+        total_e_acc += st.sum_energy as f64;
+        fatigue_e_acc += st.fatigue_energy as f64;
+        harm_e_acc += st.harmonic_peak_energy as f64;
+
+        for c in 0..12 {
+            chroma_acc[c] += st.chroma[c] as f64;
+        }
+        screech_vals.push(st.screech_ratio_db);
+
+        let diff = (st.onset_energy - prev_onset).max(0.0);
+        onset_env.push(diff);
+        flux_acc += diff / (st.onset_energy + 1.0);
+        prev_onset = st.onset_energy;
+    }
+
+    let spectral_centroid_hz = centroid_acc / nf;
+    let spectral_rolloff_hz = rolloff_acc / nf;
+    let spectral_flatness = (flatness_acc / nf).clamp(0.0, 1.0);
+    let spectral_slope = slope_acc / nf;
+    let spectral_flux = (flux_acc / nf).clamp(0.0, 1.0);
+
+    let te = total_e_acc.max(1e-9);
+    let mut band_energies = [0.0f32; 5];
+    for b in 0..5 {
+        band_energies[b] = (bands_acc[b] / te) as f32;
+    }
+    let fatigue_ratio = (fatigue_e_acc / te) as f32;
+    let harmonic_ratio = (harm_e_acc / te).clamp(0.0, 1.0) as f32;
+
+    // 90th percentile screech ratio (ignores single transient snare cracks, catches sustained howling!).
+    let p90_screech_db = if !screech_vals.is_empty() {
+        screech_vals.sort_by(|a, b| a.total_cmp(b));
+        screech_vals[screech_vals.len() * 90 / 100]
+    } else {
+        0.0
+    };
+
+    // Normalized 12-bin chroma, entropy & tonal consonance.
+    let c_sum: f64 = chroma_acc.iter().sum::<f64>().max(1e-9);
+    let mut chroma = [0.0f32; 12];
+    let mut entropy = 0.0f32;
+    for c in 0..12 {
+        let p = (chroma_acc[c] / c_sum) as f32;
+        chroma[c] = p;
+        if p > 1e-6 {
+            entropy -= p * p.ln();
+        }
+    }
+    let chroma_entropy = (entropy / 12.0f32.ln()).clamp(0.0, 1.0);
+
+    // Consonance: measure weight concentrated on mutually consonant pitch intervals (unison, 5th, 4th, maj/min 3rd).
+    const CONSONANCE_WEIGHT: [f32; 12] = [
+        1.0, 0.10, 0.45, 0.80, 0.85, 0.90, 0.15, 0.98, 0.78, 0.75, 0.55, 0.15,
+    ];
+    let mut cons_acc = 0.0f32;
+    for i in 0..12 {
+        for j in 0..12 {
+            let iv = (j + 12 - i) % 12;
+            cons_acc += chroma[i] * chroma[j] * CONSONANCE_WEIGHT[iv];
+        }
+    }
+    let chroma_consonance = cons_acc.clamp(0.0, 1.0);
+
+    // Groove periodicity via normalized autocorrelation of onset envelope over musical beat lags (0.25s..1.1s).
+    let fps = buf.sample_rate as f32 / hop_size.max(1) as f32;
+    let (groove_periodicity, onset_density_hz) = compute_groove_metrics(&onset_env, fps);
+
+    // Macro evolution: spectral & energy movement between first half and second half.
+    let h1_sum: f64 = half1_bands.iter().sum::<f64>().max(1e-9);
+    let h2_sum: f64 = half2_bands.iter().sum::<f64>().max(1e-9);
+    let mut half_diff = 0.0f32;
+    for b in 0..5 {
+        let a = (half1_bands[b] / h1_sum) as f32;
+        let b_v = (half2_bands[b] / h2_sum) as f32;
+        half_diff += (a - b_v).abs();
+    }
+    let macro_evolution = (half_diff * 1.4 + (dynamic_spread_db / 24.0)).clamp(0.0, 1.0);
+
+    // DNA retention vs. escape-velocity divergence relative to SourceReference!
+    let dna_chroma_sim = cosine_sim_12(&chroma, &reference.chroma);
+    let mut band_l2 = 0.0f32;
+    for b in 0..5 {
+        let d = band_energies[b] - reference.band_energies[b];
+        band_l2 += d * d;
+    }
+    let cent_diff = ((spectral_centroid_hz.max(80.0).ln()
+        - reference.spectral_centroid_hz.max(80.0).ln())
+    .abs()
+        / 1.8)
+        .min(1.0);
+    let dna_timbre_dist = (band_l2.sqrt() * 1.9 + cent_diff * 0.55).clamp(0.0, 1.0);
+    let dna_rhythm_dist = (((onset_density_hz - reference.onset_density_hz).abs() / 4.5) * 0.6
+        + (groove_periodicity - reference.groove_periodicity).abs() * 0.8)
+        .clamp(0.0, 1.0);
+
+    let overall_div = (0.58 * dna_timbre_dist + 0.42 * dna_rhythm_dist).clamp(0.0, 1.0);
+    // Sweet spot: genuinely transformed (div 0.35..0.88) while carrying audible harmonic/structural DNA!
+    let div_bell = (-((overall_div - 0.62) / 0.34).powi(2)).exp();
+    let tether_bell = (-((dna_chroma_sim - 0.72) / 0.36).powi(2)).exp();
+    let dna_sweet_spot = (0.55 * div_bell + 0.45 * tether_bell).clamp(0.0, 1.0);
+
+    // === Hard Ear Sanitizers ("Void Walls") ===
+    if rms_db < -42.0 || peak < 0.02 {
+        reasons.push(RejectReason::SilentOutput);
+    }
+    if clip_ratio > 0.025 {
+        reasons.push(RejectReason::SevereClipping);
+    }
+    if dc_l > 0.08 || dc_r > 0.08 {
+        reasons.push(RejectReason::ExcessiveDcOffset);
+    }
+    if stereo_corr < -0.25 {
+        reasons.push(RejectReason::PhaseCollapse);
+    }
+    if p90_screech_db > 24.0 {
+        reasons.push(RejectReason::ResonantScreech);
+    }
+    if fatigue_ratio > 0.46 && spectral_slope > -1.0 {
+        reasons.push(RejectReason::HarshFatigue);
+    }
+    if crest_db < 3.0 && dynamic_spread_db < 0.6 {
+        reasons.push(RejectReason::DeadDynamics);
+    }
+    if spectral_flatness > 0.64 || (spectral_flatness > 0.50 && harmonic_ratio < 0.16) {
+        reasons.push(RejectReason::BroadbandNoise);
+    }
+
+    let sanitizer = SanitizerReport {
+        passed: reasons.is_empty(),
+        reasons,
+        peak_screech_ratio_db: p90_screech_db,
+        fatigue_band_ratio: fatigue_ratio,
+    };
+
+    let features = FeatureVector {
+        rms_db,
+        peak_db,
+        crest_factor_db: crest_db,
+        dynamic_spread_db,
+        spectral_centroid_hz,
+        spectral_rolloff_hz,
+        spectral_flatness,
+        spectral_slope_db_per_oct: spectral_slope,
+        spectral_flux,
+        band_energies,
+        harmonic_ratio,
+        chroma_entropy,
+        chroma_consonance,
+        groove_periodicity,
+        onset_density_hz,
+        macro_evolution,
+        stereo_width,
+        stereo_correlation: stereo_corr,
+        dna_chroma_sim,
+        dna_timbre_dist,
+        dna_rhythm_dist,
+        dna_sweet_spot,
+    };
+
+    // 4D Gravity-Well Coordinates for MAP-Elites coverage map.
+    let warmth_brightness = ((spectral_centroid_hz.max(180.0).ln() - 180.0f32.ln())
+        / (3600.0f32.ln() - 180.0f32.ln()))
+    .clamp(0.0, 1.0);
+    let groove_pulse = (groove_periodicity * 0.72 + (onset_density_hz / 6.0).min(1.0) * 0.28)
+        .clamp(0.0, 1.0);
+    let harmonic_clarity = (harmonic_ratio * 0.55
+        + (1.0 - spectral_flatness) * 0.25
+        + (1.0 - chroma_entropy) * 0.20)
+        .clamp(0.0, 1.0);
+    let dna_divergence = (0.60 * overall_div + 0.40 * (1.0 - dna_chroma_sim).max(0.0)).clamp(0.0, 1.0);
+
+    let coords = GravityCoords {
+        warmth_brightness,
+        groove_pulse,
+        harmonic_clarity,
+        dna_divergence,
+    };
+
+    if !sanitizer.passed {
+        return EvaluationResult {
+            sanitizer,
+            features,
+            coords,
+            musicality_score: 0.0,
+            taste_bonus: 0.0,
+            total_fitness: 0.0,
+        };
+    }
+
+    // === Musicality Gravity-Well Score [0.0 .. 1.0] ===
+    // 1. Natural 1/f spectral balance (prefers warm-to-crisp slope around -4.5 dB/oct, low fatigue)
+    let slope_score = (-((spectral_slope + 4.5) / 4.2).powi(2)).exp();
+    let fatigue_penalty = ((fatigue_ratio - 0.24).max(0.0) * 2.2).min(0.45);
+    let low_end_presence = (band_energies[0] + band_energies[1]).clamp(0.0, 0.8);
+    let balance_score = (0.65 * slope_score
+        + 0.35 * (-((low_end_presence - 0.38) / 0.28).powi(2)).exp()
+        - fatigue_penalty)
+        .clamp(0.0, 1.0);
+
+    // 2. Tonal & harmonic beauty (consonance + harmonicity + clear pitch center without monotone buzz)
+    let entropy_bell = (-((chroma_entropy - 0.62) / 0.28).powi(2)).exp();
+    let harmonic_score =
+        (0.40 * harmonic_ratio.sqrt() + 0.35 * chroma_consonance + 0.25 * entropy_bell)
+            .clamp(0.0, 1.0);
+
+    // 3. Temporal life: rewards EITHER cohesive rhythmic groove OR evolving ambient flow.
+    let rhythm_or_ambient = groove_periodicity
+        .max(0.42 + 0.45 * macro_evolution * (1.0 - spectral_flatness))
+        .clamp(0.0, 1.0);
+    let dynamics_score = (-((crest_db - 10.5) / 5.5).powi(2)).exp() * 0.65
+        + (dynamic_spread_db / 8.0).min(1.0) * 0.35;
+
+    // 4. Stereo elegance (wide & immersive without phase issues)
+    let stereo_score = (-((stereo_width - 0.36) / 0.26).powi(2)).exp() * 0.6
+        + (-((stereo_corr - 0.58) / 0.42).powi(2)).exp() * 0.4;
+
+    // 5. Anti-screech cleanliness bonus
+    let smoothness = (1.0 - ((p90_screech_db - 12.0).max(0.0) / 14.0)).clamp(0.0, 1.0);
+
+    let musicality_score = (0.23 * balance_score
+        + 0.24 * harmonic_score
+        + 0.17 * rhythm_or_ambient
+        + 0.11 * dynamics_score
+        + 0.08 * stereo_score
+        + 0.07 * smoothness
+        + 0.10 * dna_sweet_spot)
+        .clamp(0.0, 1.0);
+
+    // Penalize near-identical copies so the fuzzer must genuinely mutate!
+    let novelty_gate = if overall_div < 0.14 {
+        0.55 + 0.45 * (overall_div / 0.14)
+    } else {
+        1.0
+    };
+    let musicality_score = musicality_score * novelty_gate;
+    let taste_bonus = taste.score_features(&features);
+    let total_fitness = (musicality_score + taste_bonus).max(0.0);
+
+    EvaluationResult {
+        sanitizer,
+        features,
+        coords,
+        musicality_score,
+        taste_bonus,
+        total_fitness,
+    }
+}
+
+fn rejected_result(reasons: Vec<RejectReason>) -> EvaluationResult {
+    EvaluationResult {
+        sanitizer: SanitizerReport {
+            passed: false,
+            reasons,
+            peak_screech_ratio_db: 0.0,
+            fatigue_band_ratio: 0.0,
+        },
+        features: FeatureVector::default(),
+        coords: GravityCoords {
+            warmth_brightness: 0.5,
+            groove_pulse: 0.0,
+            harmonic_clarity: 0.0,
+            dna_divergence: 1.0,
+        },
+        musicality_score: 0.0,
+        taste_bonus: 0.0,
+        total_fitness: 0.0,
+    }
+}
+
+fn compute_groove_metrics(onset_env: &[f32], fps: f32) -> (f32, f32) {
+    if onset_env.len() < 16 || fps <= 1.0 {
+        return (0.0, 0.0);
+    }
+    let mean = onset_env.iter().sum::<f32>() / onset_env.len() as f32;
+    let mut centered: Vec<f32> = onset_env.iter().map(|&v| v - mean).collect();
+    let var: f32 = centered.iter().map(|&v| v * v).sum::<f32>();
+    if var < 1e-8 {
+        return (0.0, 0.0);
+    }
+
+    // Count distinct onset peaks above mean + 0.65*std.
+    let std = (var / onset_env.len() as f32).sqrt();
+    let thresh = mean + 0.65 * std;
+    let mut peaks = 0usize;
+    let mut last_p = 0usize;
+    let min_gap = (0.08 * fps).round() as usize;
+    for i in 1..onset_env.len() - 1 {
+        if onset_env[i] > thresh
+            && onset_env[i] >= onset_env[i - 1]
+            && onset_env[i] >= onset_env[i + 1]
+            && (peaks == 0 || i - last_p >= min_gap)
+        {
+            peaks += 1;
+            last_p = i;
+        }
+    }
+    let dur_secs = (onset_env.len() as f32 / fps).max(0.5);
+    let onset_density = peaks as f32 / dur_secs;
+
+    // Autocorrelation peak across musical lags (0.24s .. 1.05s => ~57..250 BPM).
+    let lag_lo = ((0.24 * fps).round() as usize).max(2);
+    let lag_hi = ((1.05 * fps).round() as usize).min(centered.len() / 2);
+    let mut best_ac = 0.0f32;
+    for lag in lag_lo..=lag_hi {
+        let mut dot = 0.0f32;
+        let mut e0 = 0.0f32;
+        let mut e1 = 0.0f32;
+        let len = centered.len() - lag;
+        for i in 0..len {
+            let a = centered[i];
+            let b = centered[i + lag];
+            dot += a * b;
+            e0 += a * a;
+            e1 += b * b;
+        }
+        let norm = (e0 * e1).sqrt().max(1e-8);
+        let ac = (dot / norm).max(0.0);
+        if ac > best_ac {
+            best_ac = ac;
+        }
+    }
+    centered.clear();
+    (best_ac.clamp(0.0, 1.0), onset_density)
+}
+
+fn cosine_sim_12(a: &[f32; 12], b: &[f32; 12]) -> f32 {
+    let mut dot = 0.0f32;
+    let mut na = 0.0f32;
+    let mut nb = 0.0f32;
+    for i in 0..12 {
+        dot += a[i] * b[i];
+        na += a[i] * a[i];
+        nb += b[i] * b[i];
+    }
+    let denom = (na * nb).sqrt();
+    if denom < 1e-8 {
+        0.0
+    } else {
+        (dot / denom).clamp(0.0, 1.0)
+    }
+}

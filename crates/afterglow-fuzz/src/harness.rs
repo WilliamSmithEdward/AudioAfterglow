@@ -1,0 +1,292 @@
+use crate::mutate::{crossover_genomes, mutate_genome, random_genome};
+use afterglow_core::{
+    DeterministicRng, Genome, MacroPlugin, RejectReason, SourceBank, TasteProfile,
+};
+use afterglow_dsp::{engine::render_genome, DspContext, RenderMode};
+use afterglow_eval::{BatchEvaluator, GravityArchive, SourceReference};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FuzzConfig {
+    pub master_seed: u64,
+    pub generations: u32,
+    pub batch_size: usize,
+    pub mutation_intensity: f32,
+    pub crossover_rate: f32,
+    pub immigrant_rate: f32,
+    pub fast_tier: bool,
+    pub seed_genomes: Vec<Genome>,
+}
+
+impl Default for FuzzConfig {
+    fn default() -> Self {
+        Self {
+            master_seed: 42,
+            generations: 16,
+            batch_size: 128,
+            mutation_intensity: 0.55,
+            crossover_rate: 0.25,
+            immigrant_rate: 0.12,
+            fast_tier: true,
+            seed_genomes: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GenerationStat {
+    pub generation: u32,
+    pub evaluated: usize,
+    pub passed: usize,
+    pub improvements: usize,
+    pub cells_filled: usize,
+    pub best_fitness: f32,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CampaignReport {
+    pub master_seed: u64,
+    pub backend: String,
+    pub total_evaluated: u64,
+    pub total_passed: u64,
+    pub pass_rate: f32,
+    pub total_improvements: u64,
+    pub archive_cells_filled: usize,
+    pub archive_max_cells: usize,
+    pub best_fitness: f32,
+    pub best_id: Option<String>,
+    pub elapsed_secs: f32,
+    pub candidates_per_sec: f32,
+    pub reject_counts: BTreeMap<String, u64>,
+    pub generations: Vec<GenerationStat>,
+}
+
+/// Run a deterministic, multi-core + GPU-accelerated MAP-Elites evolutionary fuzzing campaign.
+#[allow(clippy::too_many_arguments)]
+pub fn run_campaign(
+    cfg: &FuzzConfig,
+    bank: &SourceBank,
+    plugins: &[MacroPlugin],
+    evaluator: &BatchEvaluator,
+    archive: &mut GravityArchive,
+    taste: &TasteProfile,
+) -> CampaignReport {
+    let start_all = Instant::now();
+    let render_mode = if cfg.fast_tier {
+        RenderMode::FastSnip
+    } else {
+        RenderMode::FullSnip
+    };
+
+    let reference = SourceReference::from_source_bank(bank, evaluator, cfg.fast_tier);
+    let fingerprints = bank.fingerprints();
+    let num_sources = bank.len();
+
+    let mut total_eval = 0u64;
+    let mut total_pass = 0u64;
+    let mut total_imp = 0u64;
+    let mut reject_counts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut gen_stats = Vec::with_capacity(cfg.generations as usize);
+
+    // Seed any explicit parent genomes first (for recursive invariant discovery / breeding).
+    if !cfg.seed_genomes.is_empty() {
+        let seed_bufs: Vec<_> = cfg
+            .seed_genomes
+            .par_iter()
+            .map_init(DspContext::new, |ctx, g| render_genome(g, bank, render_mode, ctx))
+            .collect();
+        let seed_evals = evaluator.evaluate_batch(&seed_bufs, &reference, taste);
+        for (g, ev) in cfg.seed_genomes.iter().cloned().zip(seed_evals.into_iter()) {
+            archive.insert(g, ev);
+        }
+    }
+
+    let start_gen = archive
+        .cells
+        .values()
+        .map(|e| e.genome.generation)
+        .max()
+        .unwrap_or(0);
+
+    for g_offset in 0..cfg.generations {
+        let gen_num = start_gen + g_offset + 1;
+        let gen_start = Instant::now();
+
+        // Step 1: Build this generation's candidate genomes deterministically.
+        let mut candidates = Vec::with_capacity(cfg.batch_size);
+        let mut sel_rng = DeterministicRng::from_seed(
+            cfg.master_seed,
+            "generation_selection",
+            &[gen_num as u64],
+        );
+
+        for c_idx in 0..cfg.batch_size {
+            let mut cand_rng = DeterministicRng::from_seed(
+                cfg.master_seed,
+                "candidate_build",
+                &[gen_num as u64, c_idx as u64],
+            );
+
+            let genome = if archive.cells.is_empty()
+                || (g_offset == 0 && cfg.seed_genomes.is_empty())
+                || (cfg.seed_genomes.is_empty() && cand_rng.chance(cfg.immigrant_rate))
+            {
+                random_genome(
+                    cfg.master_seed,
+                    gen_num,
+                    c_idx as u64,
+                    num_sources,
+                    &fingerprints,
+                    plugins,
+                    taste,
+                    &mut cand_rng,
+                )
+            } else if !cfg.seed_genomes.is_empty() && cand_rng.chance(0.45) {
+                // Focused recursive basin mutation around explicit parent seeds!
+                let p = &cfg.seed_genomes[cand_rng.range_usize(0, cfg.seed_genomes.len())];
+                if cfg.seed_genomes.len() >= 2 && cand_rng.chance(cfg.crossover_rate) {
+                    let p2 = &cfg.seed_genomes[cand_rng.range_usize(0, cfg.seed_genomes.len())];
+                    let crossed = crossover_genomes(p, p2, gen_num, c_idx as u64, &mut cand_rng);
+                    mutate_genome(
+                        &crossed,
+                        gen_num,
+                        c_idx as u64,
+                        num_sources,
+                        plugins,
+                        cfg.mutation_intensity * 0.75,
+                        taste,
+                        &mut cand_rng,
+                    )
+                } else {
+                    mutate_genome(
+                        p,
+                        gen_num,
+                        c_idx as u64,
+                        num_sources,
+                        plugins,
+                        cfg.mutation_intensity,
+                        taste,
+                        &mut cand_rng,
+                    )
+                }
+            } else if archive.cells.len() >= 2 && cand_rng.chance(cfg.crossover_rate) {
+                let pa = archive.select_parent(&mut sel_rng).unwrap();
+                let pb = archive.select_parent(&mut sel_rng).unwrap();
+                let crossed = crossover_genomes(&pa, &pb, gen_num, c_idx as u64, &mut cand_rng);
+                mutate_genome(
+                    &crossed,
+                    gen_num,
+                    c_idx as u64,
+                    num_sources,
+                    plugins,
+                    cfg.mutation_intensity * 0.65,
+                    taste,
+                    &mut cand_rng,
+                )
+            } else {
+                let pa = archive.select_parent(&mut sel_rng).unwrap();
+                mutate_genome(
+                    &pa,
+                    gen_num,
+                    c_idx as u64,
+                    num_sources,
+                    plugins,
+                    cfg.mutation_intensity,
+                    taste,
+                    &mut cand_rng,
+                )
+            };
+
+            candidates.push(genome);
+        }
+
+        // Step 2: Render all candidates across all CPU cores in parallel with reusable FFT planners.
+        let rendered_buffers: Vec<_> = candidates
+            .par_iter()
+            .map_init(DspContext::new, |ctx, g| {
+                render_genome(g, bank, render_mode, ctx)
+            })
+            .collect();
+
+        // Step 3: Evaluate entire batch (Metal/WebGPU compute shader batch STFT + Rayon reduction).
+        let evals = evaluator.evaluate_batch(&rendered_buffers, &reference, taste);
+
+        // Step 4: Deterministic sequential archive insertion.
+        let mut gen_passed = 0usize;
+        let mut gen_imp = 0usize;
+        for (genome, eval) in candidates.into_iter().zip(evals.into_iter()) {
+            total_eval += 1;
+            if eval.sanitizer.passed {
+                gen_passed += 1;
+                total_pass += 1;
+                if archive.insert(genome, eval) {
+                    gen_imp += 1;
+                    total_imp += 1;
+                }
+            } else {
+                for reason in &eval.sanitizer.reasons {
+                    let key = reject_label(*reason).to_string();
+                    *reject_counts.entry(key).or_insert(0) += 1;
+                }
+                archive.total_evaluated += 1;
+            }
+        }
+
+        let best_fit = archive
+            .cells
+            .values()
+            .map(|e| e.eval.total_fitness)
+            .fold(0.0f32, f32::max);
+
+        gen_stats.push(GenerationStat {
+            generation: gen_num,
+            evaluated: cfg.batch_size,
+            passed: gen_passed,
+            improvements: gen_imp,
+            cells_filled: archive.cells.len(),
+            best_fitness: best_fit,
+            elapsed_ms: gen_start.elapsed().as_millis() as u64,
+        });
+    }
+
+    let elapsed = start_all.elapsed().as_secs_f32().max(1e-4);
+    let best_entry = archive
+        .cells
+        .values()
+        .max_by(|a, b| a.eval.total_fitness.total_cmp(&b.eval.total_fitness));
+
+    CampaignReport {
+        master_seed: cfg.master_seed,
+        backend: evaluator.backend_label().to_string(),
+        total_evaluated: total_eval,
+        total_passed: total_pass,
+        pass_rate: total_pass as f32 / total_eval.max(1) as f32,
+        total_improvements: total_imp,
+        archive_cells_filled: archive.cells.len(),
+        archive_max_cells: archive.max_cells(),
+        best_fitness: best_entry.map(|e| e.eval.total_fitness).unwrap_or(0.0),
+        best_id: best_entry.map(|e| e.genome.id.clone()),
+        elapsed_secs: elapsed,
+        candidates_per_sec: total_eval as f32 / elapsed,
+        reject_counts,
+        generations: gen_stats,
+    }
+}
+
+fn reject_label(r: RejectReason) -> &'static str {
+    match r {
+        RejectReason::NonFiniteSamples => "non_finite",
+        RejectReason::SilentOutput => "silent",
+        RejectReason::SevereClipping => "clipping",
+        RejectReason::ExcessiveDcOffset => "dc_offset",
+        RejectReason::PhaseCollapse => "phase_collapse",
+        RejectReason::ResonantScreech => "resonant_screech",
+        RejectReason::HarshFatigue => "harsh_fatigue",
+        RejectReason::DeadDynamics => "dead_dynamics",
+        RejectReason::BroadbandNoise => "broadband_noise",
+    }
+}
