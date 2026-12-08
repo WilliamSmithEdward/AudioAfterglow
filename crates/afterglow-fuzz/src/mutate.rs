@@ -18,11 +18,15 @@ const SCALE_MODES: &[ScaleMode] = &[
 const CHORD_PROGRESSIONS: &[&[i8]] = &[
     &[0, 5, 2, 6], // i - VI - III - VII (classic cinematic / emotive return)
     &[0, 3, 5, 4], // i - iv - VI - v
+    &[0, 3, 6, 2], // i - iv - VII - III (classical circle-of-fifths sequence!)
     &[0, 2, 6, 3], // i - III - VII - iv
     &[0, 5, 3, 6], // i - VI - iv - VII
-    &[0, 4, 5, 3], // I - V - vi - IV (uplifting melodic)
+    &[0, 4, 5, 3], // I - V - vi - IV (uplifting melodic period)
+    &[0, 5, 3, 4], // I - vi - IV - V (classic cadence period)
     &[0, 6, 5, 6], // i - VII - VI - VII (hypnotic evolving loop)
     &[0, 3, 0, 4], // i - iv - i - v (intimate home return)
+    &[0, 1, 3, 4], // i - ii - IV - v (luminous Dorian lift)
+    &[0, 4, 5, 2], // i - v - VI - III (poignant harmonic descent)
     &[0, 5, 4, 3], // i - VI - v - iv
 ];
 

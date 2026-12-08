@@ -397,7 +397,178 @@ fn sample_wavetable(table: &[f32; 512], phase01: f32) -> f32 {
     table[i0] * (1.0 - frac) + table[i1] * frac
 }
 
-/// Evolving A - A' - B - A melodic lead / pluck / arpeggio synthesized from source harmonic DNA.
+/// Solve classical parsimonious voice leading + Plomp-Levelt Low-Interval-Limit voicing
+/// for a chord progression: retains common tones, minimizes total semitone motion, avoids
+/// muddy close intervals below A3 (MIDI 57), and discourages outer-voice parallel 5ths/8ves.
+fn voice_lead_chord_progression(
+    arrangement: &Arrangement,
+    rel_scale: &[u8],
+    n_tones: usize,
+    base_midi: i32,
+    global_transpose_st: f32,
+) -> Vec<[f32; 4]> {
+    let prog_len = arrangement.chord_progression.len().max(1);
+    let tones = n_tones.clamp(3, 4);
+    let mut voiced_midi = vec![[60.0f32; 4]; prog_len];
+
+    // Helper: generate all candidate MIDI pitches within [52..78] matching a chord's pitch classes.
+    let chord_pitches = |step: usize| -> Vec<i32> {
+        let root_deg = arrangement.chord_degree_at(step) as i32;
+        // Use warm add9 color on contrast section (step % 4 == 2) when 4 tones are active!
+        let offsets: [i32; 4] = if tones == 4 && step % 4 == 2 {
+            [0, 2, 4, 8] // root, 3rd, 5th, 9th
+        } else {
+            [0, 2, 4, 6] // root, 3rd, 5th, 7th
+        };
+        let mut pcs = Vec::with_capacity(tones);
+        for &off in offsets.iter().take(tones) {
+            let semi = Arrangement::degree_to_semitones(rel_scale, root_deg + off);
+            let m = (base_midi + semi) + global_transpose_st.round() as i32;
+            let pc = m.rem_euclid(12);
+            if !pcs.contains(&pc) {
+                pcs.push(pc);
+            }
+        }
+        // Fallback if scale is very small (e.g. fifths)
+        while pcs.len() < tones {
+            let extra = (pcs[0] + 7 * pcs.len() as i32).rem_euclid(12);
+            pcs.push(extra);
+        }
+        pcs
+    };
+
+    // Build all candidate ascending voicings for a given set of pitch classes within [52..78].
+    let enumerate_voicings = |pcs: &[i32]| -> Vec<[i32; 4]> {
+        let mut per_pc: Vec<Vec<i32>> = Vec::with_capacity(tones);
+        for &pc in pcs.iter().take(tones) {
+            let mut opts = Vec::new();
+            for oct in 4..=6 {
+                let m = oct * 12 + pc;
+                if (52..=78).contains(&m) {
+                    opts.push(m);
+                }
+            }
+            if opts.is_empty() {
+                opts.push(60 + pc);
+            }
+            per_pc.push(opts);
+        }
+        let mut out = Vec::new();
+        if tones == 3 {
+            for &a in &per_pc[0] {
+                for &b in &per_pc[1] {
+                    for &c in &per_pc[2] {
+                        let mut v = [a, b, c, c + 12];
+                        v[..3].sort_unstable();
+                        if v[0] < v[1] && v[1] < v[2] {
+                            out.push(v);
+                        }
+                    }
+                }
+            }
+        } else {
+            for &a in &per_pc[0] {
+                for &b in &per_pc[1] {
+                    for &c in &per_pc[2] {
+                        for &d in &per_pc[3] {
+                            let mut v = [a, b, c, d];
+                            v.sort_unstable();
+                            if v[0] < v[1] && v[1] < v[2] && v[2] < v[3] {
+                                out.push(v);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    };
+
+    // Evaluate Plomp-Levelt Low-Interval-Limit + classical SATB spacing cost for a single chord.
+    let spacing_cost = |v: &[i32; 4]| -> f32 {
+        let mut cost = 0.0f32;
+        // Low Interval Limit: below A3 (MIDI 57, 220 Hz), avoid tight intervals (< 5 semitones) that create roughness/mud!
+        let low_gap = v[1] - v[0];
+        if v[0] < 57 && low_gap < 5 {
+            cost += 24.0 + (5 - low_gap) as f32 * 4.0;
+        }
+        // Avoid harsh minor-2nd clashes in mid-low register (< MIDI 67)
+        for t in 0..(tones - 1) {
+            let gap = v[t + 1] - v[t];
+            if gap <= 1 && v[t] < 67 {
+                cost += 18.0;
+            }
+            // Classical SATB upper-voice cohesion: upper voices ideally within an octave
+            if t >= 1 && gap > 12 {
+                cost += (gap - 12) as f32 * 1.6;
+            }
+        }
+        // Keep center of gravity comfortably around warm middle register (~MIDI 63)
+        let avg = (0..tones).map(|t| v[t] as f32).sum::<f32>() / tones as f32;
+        cost += (avg - 63.5).abs() * 0.55;
+        cost
+    };
+
+    let mut prev: Option<[i32; 4]> = None;
+    for step in 0..prog_len {
+        let pcs = chord_pitches(step);
+        let candidates = enumerate_voicings(&pcs);
+        let mut best = [55, 60, 64, 67];
+        let mut best_cost = f32::MAX;
+
+        for cand in &candidates {
+            let mut cost = spacing_cost(cand);
+            if let Some(p) = prev {
+                // Law of Retention & Parsimonious Voice Leading: reward common tones, minimize total motion.
+                let mut motion = 0.0f32;
+                for t in 0..tones {
+                    let d = (cand[t] - p[t]).abs();
+                    if d == 0 {
+                        motion -= 1.4; // Bonus for keeping common tone steady!
+                    } else {
+                        motion += d as f32 + if d > 4 { (d - 4) as f32 * 0.9 } else { 0.0 };
+                    }
+                }
+                cost += motion * 1.45;
+
+                // Discourage parallel perfect 5ths or octaves in outer voices (classical counterpoint rule).
+                let top = tones - 1;
+                let prev_outer = (p[top] - p[0]).rem_euclid(12);
+                let cand_outer = (cand[top] - cand[0]).rem_euclid(12);
+                let move_low = cand[0] - p[0];
+                let move_top = cand[top] - p[top];
+                if (prev_outer == 0 || prev_outer == 7)
+                    && prev_outer == cand_outer
+                    && move_low != 0
+                    && move_low.signum() == move_top.signum()
+                {
+                    cost += 7.5;
+                }
+                // Reward gentle contrary motion between bass voice and top voice!
+                if move_low != 0 && move_top != 0 && move_low.signum() != move_top.signum() {
+                    cost -= 1.2;
+                }
+            }
+            if cost < best_cost {
+                best_cost = cost;
+                best = *cand;
+            }
+        }
+        prev = Some(best);
+        for t in 0..4 {
+            voiced_midi[step][t] = best[t] as f32;
+        }
+    }
+
+    voiced_midi
+        .into_iter()
+        .map(|m| [midi_to_hz(m[0]), midi_to_hz(m[1]), midi_to_hz(m[2]), midi_to_hz(m[3])])
+        .collect()
+}
+
+/// Evolving A (Antecedent) - A' (Consequent) - B (Contrast) - A (Return) melodic lead / keys
+/// using classical arch contour, Meyer/Huron gap-fill, GTTM metric hierarchy, human swing,
+/// delayed vibrato, and warm electromechanical tine/felt attack physics from source harmonic DNA.
 #[allow(clippy::too_many_arguments)]
 fn render_melodic_motif(
     harm_src: &StereoBuffer,
@@ -426,6 +597,9 @@ fn render_melodic_motif(
     let beats_per_bar = arrangement.beats_per_chord.clamp(2.0, 8.0);
     let bar_frames = ((beat_samples * beats_per_bar).round() as usize).max(1024);
     let step_frames = (bar_frames / steps_per_bar).max(128);
+    // Subtle human swing offset on odd steps (~7.5% of step duration, clamped to <= 12 ms)
+    let swing_frames = ((step_frames as f32 * 0.075).min(0.012 * sr).round() as usize)
+        .min(step_frames / 4);
 
     let wt = build_source_dna_wavetable(harm_src, sample_rate, planner, 1.85);
     let mut mrng = DeterministicRng::from_seed(motif_seed, "melodic_motif", &[steps_per_bar as u64]);
@@ -446,67 +620,123 @@ fn render_melodic_motif(
         }
     }
 
-    // Build memorable 1-bar Theme A motif (stepwise melodic contour anchored on chord tones!).
-    let dens = density.clamp(0.32, 0.85);
+    // === Phrase A (Antecedent / Question): Arch contour + Gap-Fill + Metric Hierarchy + Breathing Rests ===
+    let dens = density.clamp(0.32, 0.78);
     let mut motif_a: Vec<Option<(i32, f32)>> = vec![None; steps_per_bar];
-    let chord_tones = [0i32, 2, 4, 4, 7];
+    let chord_tones = [0i32, 2, 4, 7];
     let mut cur_deg = *mrng.choose(&[0i32, 2, 4]).unwrap_or(&0);
+    let mut last_delta = 0i32;
+    let climax_step = (steps_per_bar * 5) / 8; // Emotional peak ~62% through phrase
+    let cadence_step = steps_per_bar.saturating_sub(2); // Open cadence leaves final step to breathe!
+
     for s in 0..steps_per_bar {
+        // Leave last step airy as natural phrase breathing space (negative space!)
+        if s == steps_per_bar - 1 && mrng.chance(0.78) {
+            continue;
+        }
+        let is_downbeat = s == 0;
         let is_strong = s == 0 || s == steps_per_bar / 2 || (steps_per_bar == 16 && s % 4 == 0);
-        let dna_boost = (step_energy[s] / max_se) * 0.28;
-        let prob = if s == 0 {
-            0.95
+        let dna_boost = (step_energy[s] / max_se) * 0.24;
+        let prob = if is_downbeat {
+            0.96
+        } else if s == cadence_step {
+            0.88
         } else if is_strong {
-            (dens + 0.18 + dna_boost).min(0.92)
+            (dens + 0.14 + dna_boost).min(0.88)
         } else {
-            (dens * 0.72 + dna_boost).min(0.85)
+            (dens * 0.64 + dna_boost).min(0.76)
         };
+
         if mrng.chance(prob) {
-            if s == 0 {
+            let prev_deg = cur_deg;
+            if is_downbeat {
                 cur_deg = *mrng.choose(&[0i32, 2, 4]).unwrap_or(&0);
-            } else if is_strong && mrng.chance(0.65) {
-                // Gravitate smoothly toward nearest chord tone on strong beats!
-                let target = *mrng.choose(&chord_tones).unwrap_or(&0);
-                cur_deg += (target - cur_deg).clamp(-2, 2);
+            } else if s == cadence_step {
+                // Antecedent ends on an OPEN Half-Cadence (dominant 5th = 4, supertonic = 1, or leading = 6)
+                // creating musical tension ("question") awaiting Phrase A's answer!
+                let hc_target = *mrng.choose(&[4i32, 4, 1, scale_len - 1]).unwrap_or(&4);
+                cur_deg = hc_target.clamp(0, scale_len + 1);
+            } else if last_delta.abs() >= 3 {
+                // Meyer / Huron Gap-Fill Principle: after a wide leap (>= 3 scale degrees),
+                // step back in the OPPOSITE direction to fill the melodic gap!
+                let recover = -last_delta.signum() * *mrng.choose(&[1i32, 1, 2]).unwrap_or(&1);
+                cur_deg = (cur_deg + recover).clamp(-1, scale_len + 2);
+            } else if is_strong {
+                // GTTM Metric Hierarchy: gravitate toward stable chord tones following gentle arch contour
+                let arch_bias = if s <= climax_step { 1 } else { -1 };
+                let target = if s == climax_step {
+                    *mrng.choose(&[4i32, 5, 7]).unwrap_or(&4)
+                } else {
+                    *mrng.choose(&chord_tones).unwrap_or(&2)
+                };
+                let step_move = (target - cur_deg).clamp(-3, 3);
+                cur_deg = (cur_deg + if step_move == 0 { arch_bias } else { step_move })
+                    .clamp(-1, scale_len + 2);
             } else {
-                // Stepwise vocal/synth motion (-2..+2 scale degrees, mostly +/-1).
-                let delta = *mrng.choose(&[-2i32, -1, -1, 0, 1, 1, 2]).unwrap_or(&1);
-                cur_deg = (cur_deg + delta).clamp(-2, scale_len + 2);
+                // Passing tone / neighbor tone / occasional expressive leap on weak beats
+                let arch_dir = if s < climax_step { 1i32 } else { -1i32 };
+                let delta = if mrng.chance(0.16) {
+                    arch_dir * 3 // expressive leap (will trigger Gap-Fill recovery on next note!)
+                } else if mrng.chance(0.58) {
+                    arch_dir * *mrng.choose(&[1i32, 1, 2]).unwrap_or(&1)
+                } else {
+                    *mrng.choose(&[-1i32, 0, 1]).unwrap_or(&0)
+                };
+                cur_deg = (cur_deg + delta).clamp(-1, scale_len + 2);
             }
-            let vel = if is_strong {
-                mrng.range_f32(0.82, 1.0)
+            last_delta = cur_deg - prev_deg;
+
+            // Metric hierarchy velocity: downbeat strongest, strong beats warm, weak beats delicate
+            let vel = if is_downbeat {
+                mrng.range_f32(0.88, 1.0)
+            } else if is_strong || s == climax_step {
+                mrng.range_f32(0.76, 0.92)
             } else {
-                mrng.range_f32(0.55, 0.85)
+                mrng.range_f32(0.52, 0.74)
             };
             motif_a[s] = Some((cur_deg, vel));
         }
     }
 
-    // Theme A': preserves first 60% of A verbatim so listener recognizes the hook, ornaments tail!
+    // === Phrase A' (Consequent / Answer): keeps first ~55% of A verbatim, resolves to Authentic Cadence! ===
     let mut motif_ap = motif_a.clone();
-    let tail_start = (steps_per_bar * 5) / 8;
+    let tail_start = (steps_per_bar * 9) / 16;
+    let resolve_target = *mrng.choose(&[0i32, 0, 2]).unwrap_or(&0); // Tonic (Do) or warm 3rd (Mi)
+    let mut prev_tail = motif_ap[..tail_start]
+        .iter()
+        .rev()
+        .find_map(|o| o.map(|(d, _)| d))
+        .unwrap_or(2);
     for s in tail_start..steps_per_bar {
-        if let Some((deg, vel)) = motif_ap[s] {
-            if mrng.chance(0.55) {
-                let lift = *mrng.choose(&[1i32, 2, -1]).unwrap_or(&1);
-                motif_ap[s] = Some(((deg + lift).clamp(-2, scale_len + 3), (vel * 1.05).min(1.0)));
-            }
-        } else if mrng.chance(0.28) {
-            motif_ap[s] = Some((*mrng.choose(&[2i32, 4, 5]).unwrap_or(&4), 0.72));
+        if s == cadence_step {
+            // Closed Authentic Cadence answering Phrase A's question!
+            motif_ap[s] = Some((resolve_target, 0.90));
+            prev_tail = resolve_target;
+        } else if s == steps_per_bar - 1 {
+            // Let the resolved tonic ring cleanly into breathing space
+            motif_ap[s] = None;
+        } else if let Some((_, vel)) = motif_ap[s] {
+            // Stepwise descent/approach guiding smoothly into the authentic cadence tone
+            let dir = (resolve_target - prev_tail).signum();
+            let stepped = (prev_tail + dir).clamp(-1, scale_len + 2);
+            motif_ap[s] = Some((stepped, (vel * 0.96).clamp(0.55, 0.92)));
+            prev_tail = stepped;
         }
     }
 
-    // Theme B (Contrast / Development): melodic lift (+2 scale degrees) + smoother phrasing before home return!
+    // === Phrase B (Development / Climax): elevated lyrical contour + leading suspension back home ===
     let mut motif_b: Vec<Option<(i32, f32)>> = vec![None; steps_per_bar];
     for s in 0..steps_per_bar {
-        if let Some((deg, vel)) = motif_a[s] {
-            if s % 2 == 0 || mrng.chance(0.70) {
-                let lifted = (deg + 2).clamp(0, scale_len + 4);
-                motif_b[s] = Some((lifted, vel));
+        if s == cadence_step {
+            // Tendency tone (leading/subtonic or dominant) pulling smoothly back to returning Phrase A!
+            motif_b[s] = Some((*mrng.choose(&[scale_len - 1, 4]).unwrap_or(&4), 0.82));
+        } else if s == steps_per_bar - 1 {
+            motif_b[s] = None;
+        } else if let Some((deg, vel)) = motif_a[s] {
+            if s % 2 == 0 || mrng.chance(0.68) {
+                let lifted = (deg + 2).clamp(0, scale_len + 3);
+                motif_b[s] = Some((lifted, (vel * 1.03).min(0.98)));
             }
-        } else if s == steps_per_bar - 2 && mrng.chance(0.65) {
-            // Leading tone / suspension into the returning Theme A!
-            motif_b[s] = Some((scale_len - 1, 0.78));
         }
     }
 
@@ -517,8 +747,9 @@ fn render_melodic_motif(
     } else {
         0.0
     };
-    let atk_step = 1.0 / (0.014 * sr).max(6.0);
-    let decay_coeff = (-1.0 / (note_decay_secs.clamp(0.14, 0.65) * sr)).exp();
+    let atk_step = 1.0 / (0.012 * sr).max(6.0);
+    let decay_coeff = (-1.0 / (note_decay_secs.clamp(0.16, 0.72) * sr)).exp();
+    let chime_decay = (-1.0 / (0.036 * sr)).exp();
     let base_tone = tone_hz.clamp(680.0, 2350.0);
     let timbre_blend = source_timbre_blend.clamp(0.32, 0.72);
 
@@ -532,7 +763,11 @@ fn render_melodic_motif(
     let mut src_rate = 1.0f32;
     let mut phase_a = 0.0f32;
     let mut phase_b = 0.0f32;
+    let mut phase_tine = 0.0f32;
+    let mut vib_phase = 0.0f32;
+    let mut note_age_secs = 0.0f32;
     let mut amp_env = 0.0f32;
+    let mut chime_env = 0.0f32;
     let mut filt_env = 0.0f32;
     let mut in_attack = false;
     let mut cur_vel = 0.75f32;
@@ -551,9 +786,17 @@ fn render_melodic_motif(
     let mut hp_out_r = 0.0f32;
 
     let mut last_global_step = usize::MAX;
+    let inv_sr = 1.0 / sr;
 
     for i in 0..target_frames {
-        let global_step = i / step_frames;
+        // Apply subtle human groove swing to odd subdivisions
+        let raw_step = i / step_frames;
+        let in_step = i % step_frames;
+        let global_step = if raw_step % 2 == 1 && in_step < swing_frames {
+            raw_step.saturating_sub(1)
+        } else {
+            raw_step
+        };
         let bar_idx = global_step / steps_per_bar;
         let step_in_bar = global_step % steps_per_bar;
         let section = bar_idx % 4;
@@ -596,21 +839,29 @@ fn render_melodic_motif(
                     sr_ratio *= 2.0;
                 }
                 src_rate = sr_ratio;
-                // Jump to a deterministic musical offset in the source harmonic stem anchored by the motif step
                 let anchor = ((bar_idx * steps_per_bar + step_in_bar) * (harm_src.len() / 32).max(64))
                     % harm_src.len().max(1);
                 src_read_pos = anchor as f32;
 
                 cur_vel = vel;
-                // Clean natural re-articulation dip so consecutive notes pluck warmly instead of droning
-                amp_env *= 0.25;
+                // Clean natural re-articulation dip + acoustic hammer/tine strike impulse
+                amp_env *= 0.24;
                 in_attack = true;
-                filt_env = 0.85;
-                note_pan = ((step_in_bar as f32 * 0.85).sin() * 0.24).clamp(-0.30, 0.30);
+                note_age_secs = 0.0;
+                chime_env = vel * vel; // Velocity-sensitive tine bell strike!
+                filt_env = 0.55 + 0.45 * vel;
+                note_pan = ((step_in_bar as f32 * 0.85).sin() * 0.22).clamp(-0.28, 0.28);
             }
         }
 
         cur_hz = glide_coeff * cur_hz + (1.0 - glide_coeff) * target_hz;
+        note_age_secs += inv_sr;
+        // Delayed singing vibrato (~5.2 Hz) blooms smoothly after 110 ms on sustained tones (~+/-6.5 cents)
+        let vib_ramp = ((note_age_secs - 0.11) / 0.18).clamp(0.0, 1.0);
+        vib_phase = (vib_phase + 5.2 * inv_sr).fract();
+        let vib_mult = 1.0 + 0.0038 * vib_ramp * (TAU * vib_phase).sin();
+        let inst_hz = cur_hz * vib_mult;
+
         if in_attack {
             amp_env += atk_step * cur_vel;
             if amp_env >= cur_vel {
@@ -620,19 +871,25 @@ fn render_melodic_motif(
         } else {
             amp_env *= decay_coeff;
         }
+        chime_env *= chime_decay;
         filt_env *= (-1.0 / (0.14 * sr)).exp();
 
-        // Warm electric-piano / felt-keys blend: silky source-colored wavetable + pure warm sine core!
-        phase_a = (phase_a + cur_hz / sr).fract();
-        phase_b = (phase_b + (cur_hz * 1.0028) / sr).fract();
+        // Warm electric-piano / felt-keys blend: silky source-colored wavetable + warm sine core + tine chime!
+        phase_a = (phase_a + inst_hz * inv_sr).fract();
+        phase_b = (phase_b + (inst_hz * 1.0026) * inv_sr).fract();
+        // Fixed-free metal tine overtone (~2.76x fundamental) gives authentic organic attack articulation!
+        phase_tine = (phase_tine + (inst_hz * 2.756).min(sr * 0.38) * inv_sr).fract();
         let sine_core = (TAU * phase_a).sin();
+        let tine_chime = (TAU * phase_tine).sin() * chime_env * 0.11;
 
-        let osc_l = sample_wavetable(&wt, phase_a) * 0.44
-            + sample_wavetable(&wt, phase_b) * 0.20
-            + sine_core * 0.36;
-        let osc_r = sample_wavetable(&wt, phase_b) * 0.44
-            + sample_wavetable(&wt, phase_a) * 0.20
-            + sine_core * 0.36;
+        let osc_l = sample_wavetable(&wt, phase_a) * 0.42
+            + sample_wavetable(&wt, phase_b) * 0.19
+            + sine_core * 0.36
+            + tine_chime;
+        let osc_r = sample_wavetable(&wt, phase_b) * 0.42
+            + sample_wavetable(&wt, phase_a) * 0.19
+            + sine_core * 0.36
+            + tine_chime;
 
         // Pitch-tracked real harmonic source audio woven deeply into the melody note's envelope!
         let raw_sl = sample_hermite(&harm_src.left, src_read_pos);
@@ -643,11 +900,15 @@ fn render_melodic_motif(
         hp_prev_l = raw_sl;
         hp_prev_r = raw_sr;
 
-        let mix_l = (osc_l * (1.0 - timbre_blend * 0.46) + hp_out_l * timbre_blend * 1.15) * amp_env;
-        let mix_r = (osc_r * (1.0 - timbre_blend * 0.46) + hp_out_r * timbre_blend * 1.15) * amp_env;
+        let raw_mix_l = (osc_l * (1.0 - timbre_blend * 0.46) + hp_out_l * timbre_blend * 1.15) * amp_env;
+        let raw_mix_r = (osc_r * (1.0 - timbre_blend * 0.46) + hp_out_r * timbre_blend * 1.15) * amp_env;
+        // Velocity-sensitive asymmetric pickup/tube warmth (even harmonics bloom on accents, pure on soft notes)
+        let asym = 0.08 * cur_vel;
+        let mix_l = (raw_mix_l + asym * raw_mix_l * raw_mix_l).tanh();
+        let mix_r = (raw_mix_r + asym * raw_mix_r * raw_mix_r).tanh();
 
         // Velvety Butterworth Cytomic 2-pole LPF (Q = 0.68 — zero nasal peak, warm vintage rolloff!)
-        let fc = (base_tone * bright_mult * (0.62 + 0.85 * filt_env)).clamp(320.0, 3200.0_f32.min(sr * 0.34));
+        let fc = (base_tone * bright_mult * (0.58 + 0.88 * filt_env)).clamp(320.0, 3200.0_f32.min(sr * 0.34));
         let g = (PI * fc / sr).tan();
         let k = 1.0 / 0.68;
         let a1 = 1.0 / (1.0 + g * (g + k));
@@ -674,7 +935,7 @@ fn render_melodic_motif(
     StereoBuffer::from_channels(sample_rate, left, right)
 }
 
-/// Lush, voice-led evolving chord pad/keys tracking the Arrangement chord progression from source DNA.
+/// Lush, parsimoniously voice-led evolving chord pad/keys respecting the Plomp-Levelt Low Interval Limit.
 #[allow(clippy::too_many_arguments)]
 fn render_chord_weaver(
     harm_src: &StereoBuffer,
@@ -709,25 +970,17 @@ fn render_chord_weaver(
     let src_mix = source_blend.clamp(0.15, 0.72);
     let pulse = pulse_depth.clamp(0.0, 0.48);
 
-    // Precompute voice-led chord frequencies for each step in the progression.
-    let prog_len = arrangement.chord_progression.len().max(1);
-    let mut chord_freqs = vec![[220.0f32; 4]; prog_len];
-    let chord_offsets = [0i32, 2, 4, 6]; // root, 3rd, 5th, 7th
-    for step in 0..prog_len {
-        let root_deg = arrangement.chord_degree_at(step) as i32;
-        for t in 0..4 {
-            let semi = Arrangement::degree_to_semitones(&rel_scale, root_deg + chord_offsets[t]);
-            let mut midi = (base_midi + semi) as f32 + global_transpose_st;
-            // Smooth voice leading: keep all chord tones cozy in MIDI 52..74 (165..587 Hz) — zero mud, zero shriek!
-            while midi < 53.0 {
-                midi += 12.0;
-            }
-            while midi > 74.0 {
-                midi -= 12.0;
-            }
-            chord_freqs[step][t] = midi_to_hz(midi);
-        }
-    }
+    // Solve true parsimonious voice-led chord frequencies respecting Low-Interval-Limit spacing!
+    let chord_freqs = voice_lead_chord_progression(
+        arrangement,
+        &rel_scale,
+        n_tones,
+        base_midi,
+        global_transpose_st,
+    );
+    let prog_len = chord_freqs.len().max(1);
+    // Subtle 11 ms rolled-chord micro-arpeggiation stagger across chord tones on transitions
+    let roll_step_frames = ((0.011 * sr).round() as usize).max(1);
 
     let mut cur_hz = chord_freqs[0];
     let mut ph_l = [0.0f32; 4];
@@ -739,7 +992,7 @@ fn render_chord_weaver(
     let mut ic1_r = 0.0f32;
     let mut ic2_r = 0.0f32;
 
-    // 1-pole 190 Hz HPF on harmonic source texture so pad stays silky and clean
+    // 1-pole 195 Hz HPF on harmonic source texture so pad stays silky and clean
     let hp_a = (-TAU * 195.0 / sr).exp();
     let mut hp_pl = 0.0f32;
     let mut hp_pr = 0.0f32;
@@ -751,8 +1004,10 @@ fn render_chord_weaver(
 
     for i in 0..target_frames {
         let bar_idx = i / chord_frames;
+        let frame_in_bar = i % chord_frames;
         let prog_step = bar_idx % prog_len;
-        let local_in_bar = (i % chord_frames) as f32 / chord_frames as f32;
+        let prev_step = (bar_idx + prog_len - 1) % prog_len;
+        let local_in_bar = frame_in_bar as f32 / chord_frames as f32;
         let section = bar_idx % 4;
         let bright_mult = arrangement.form.section_brightness(section, arrangement.evolution_depth);
 
@@ -768,12 +1023,23 @@ fn render_chord_weaver(
         let mut acc_l = 0.0f32;
         let mut acc_r = 0.0f32;
         for t in 0..n_tones {
-            cur_hz[t] = glide_coeff * cur_hz[t] + (1.0 - glide_coeff) * chord_freqs[prog_step][t];
+            // Rolled-chord stagger: lower voices settle first, upper extensions bloom 11..33 ms later
+            let target_f = if bar_idx > 0 && frame_in_bar < t * roll_step_frames {
+                chord_freqs[prev_step][t]
+            } else {
+                chord_freqs[prog_step][t]
+            };
+            cur_hz[t] = glide_coeff * cur_hz[t] + (1.0 - glide_coeff) * target_f;
             let det = if t % 2 == 0 { detune_ratio } else { 1.0 / detune_ratio };
             ph_l[t] = (ph_l[t] + cur_hz[t] / sr).fract();
             ph_r[t] = (ph_r[t] + (cur_hz[t] * det) / sr).fract();
-            // Spread chord voices gently across stereo panorama
-            let w_l = if t % 2 == 0 { 0.62 } else { 0.38 };
+            // Spread chord voices gently across stereo panorama (keep lowest voice closest to center!)
+            let w_l = match t {
+                0 => 0.52,
+                1 => 0.64,
+                2 => 0.36,
+                _ => 0.60,
+            };
             let w_r = 1.0 - w_l;
             let vl = sample_wavetable(&wt, ph_l[t]);
             let vr = sample_wavetable(&wt, ph_r[t]);
@@ -904,10 +1170,24 @@ fn render_bass_groove(
             let pat = if bar_idx % 4 == 3 { &pat_turn } else { &pat_a };
             if let Some((deg_off, vel)) = pat[step_in_bar] {
                 let chord_deg = arrangement.chord_degree_at(bar_idx) as i32;
-                let semi = Arrangement::degree_to_semitones(&rel_scale, chord_deg + deg_off);
+                let next_chord_deg = arrangement.chord_degree_at(bar_idx + 1) as i32;
+                // Counterpoint passing-tone approach: on turnaround step 14 before a chord change,
+                // step smoothly 1 scale degree above or below the upcoming root!
+                let target_deg = if step_in_bar == 14 && next_chord_deg != chord_deg {
+                    let dir = (next_chord_deg - chord_deg).signum();
+                    next_chord_deg - dir
+                } else {
+                    chord_deg + deg_off
+                };
+                let semi = Arrangement::degree_to_semitones(&rel_scale, target_deg);
                 let mut midi = (base_midi + semi) as f32 + global_transpose_st;
-                // Keep bass strictly in the clean melodic bass sweet spot (MIDI 30..48 => ~46..131 Hz)!
-                while midi < 30.0 {
+                // Low Interval Limit: keep deep bass clean (MIDI 32..48 => ~52..131 Hz),
+                // avoiding muddy 3rds in the deepest sub octave (< MIDI 41)
+                if deg_off == 2 && midi < 41.0 {
+                    midi = (base_midi + Arrangement::degree_to_semitones(&rel_scale, chord_deg)) as f32
+                        + global_transpose_st;
+                }
+                while midi < 32.0 {
                     midi += 12.0;
                 }
                 while midi > 48.0 {
@@ -916,7 +1196,7 @@ fn render_bass_groove(
                 target_hz = midi_to_hz(midi);
                 cur_vel = vel;
                 in_atk = true;
-                filt_env = 1.0;
+                filt_env = 0.65 + 0.35 * vel;
             }
         }
 

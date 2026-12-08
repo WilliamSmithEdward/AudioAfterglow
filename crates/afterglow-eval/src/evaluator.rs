@@ -230,6 +230,8 @@ fn cpu_compute_frame_stats(
         let mut low_slope_e = 0.0f32;
         let mut high_slope_e = 0.0f32;
         let mut max_screech = 0.0f32;
+        let mut pk_hz = [0.0f32; 8];
+        let mut pk_mag = [0.0f32; 8];
 
         for k in 1..256 {
             let m = mags[k];
@@ -268,8 +270,24 @@ fn cpu_compute_frame_stats(
 
             if (2..254).contains(&k) {
                 let nb = 0.25 * (mags[k - 2] + mags[k - 1] + mags[k + 1] + mags[k + 2]);
-                if m > mags[k - 1] && m > mags[k + 1] && m > nb * 2.05 {
-                    st.harmonic_peak_energy += e;
+                if m > mags[k - 1] && m > mags[k + 1] {
+                    if m > nb * 2.05 {
+                        st.harmonic_peak_energy += e;
+                    }
+                    if (60.0..=5000.0).contains(&hz) {
+                        let mut min_idx = 0usize;
+                        let mut min_val = pk_mag[0];
+                        for p in 1..8 {
+                            if pk_mag[p] < min_val {
+                                min_val = pk_mag[p];
+                                min_idx = p;
+                            }
+                        }
+                        if m > min_val {
+                            pk_hz[min_idx] = hz;
+                            pk_mag[min_idx] = m;
+                        }
+                    }
                 }
                 if (1100.0..=9500.0).contains(&hz) && m > 0.15 {
                     let ratio = m / nb.max(1e-4);
@@ -296,6 +314,31 @@ fn cpu_compute_frame_stats(
                 break;
             }
         }
+
+        // Plomp-Levelt (1965) / Sethares analytical critical-band sensory roughness over top 8 peaks.
+        let max_pk = pk_mag.iter().copied().fold(0.0f32, f32::max);
+        let pk_thresh = (max_pk * 0.08).max(1e-4);
+        let mut rough_acc = 0.0f32;
+        let mut sum_pk_mag = 0.0f32;
+        for p in 0..8 {
+            if pk_mag[p] < pk_thresh {
+                continue;
+            }
+            sum_pk_mag += pk_mag[p];
+            for q in (p + 1)..8 {
+                if pk_mag[q] < pk_thresh {
+                    continue;
+                }
+                let f_lo = pk_hz[p].min(pk_hz[q]);
+                let df = (pk_hz[p] - pk_hz[q]).abs();
+                let s = 0.24 / (0.021 * f_lo + 19.0);
+                let x = s * df;
+                let d = ((-3.5 * x).exp() - (-5.75 * x).exp()).max(0.0) * 5.5;
+                let w_pq = pk_mag[p].min(pk_mag[q]);
+                rough_acc += w_pq * d;
+            }
+        }
+        st.sensory_roughness = ((rough_acc * 1.6) / sum_pk_mag.max(1e-5)).clamp(0.0, 1.0);
 
         st.screech_ratio_db = if max_screech > 1.0 {
             20.0 * max_screech.log10()
@@ -398,6 +441,7 @@ fn reduce_and_score(
     let mut rolloff_acc = 0.0f32;
     let mut flatness_acc = 0.0f32;
     let mut slope_acc = 0.0f32;
+    let mut rough_acc = 0.0f32;
     let mut bands_acc = [0.0f64; 5];
     let mut total_e_acc = 0.0f64;
     let mut fatigue_e_acc = 0.0f64;
@@ -427,6 +471,7 @@ fn reduce_and_score(
         let arith = (sm / 255.0).max(1e-7);
         flatness_acc += (geom / arith).clamp(0.0, 1.0);
         slope_acc += st.slope_val;
+        rough_acc += st.sensory_roughness;
 
         bands_acc[0] += st.band_sub as f64;
         bands_acc[1] += st.band_low as f64;
@@ -475,6 +520,7 @@ fn reduce_and_score(
     let spectral_rolloff_hz = rolloff_acc / nf;
     let spectral_flatness = (flatness_acc / nf).clamp(0.0, 1.0);
     let spectral_slope = slope_acc / nf;
+    let sensory_roughness = (rough_acc / nf).clamp(0.0, 1.0);
     let spectral_flux = (flux_acc / nf).clamp(0.0, 1.0);
 
     let te = total_e_acc.max(1e-9);
@@ -673,6 +719,7 @@ fn reduce_and_score(
         mud_ratio,
         melodic_motion,
         phrase_return,
+        sensory_roughness,
         stereo_width,
         stereo_correlation: stereo_corr,
         dna_chroma_sim,
@@ -711,9 +758,9 @@ fn reduce_and_score(
         };
     }
 
-    // === Musicality Gravity-Well Score [0.0 .. 1.0] (Studio-clean, melodic, evolving!) ===
-    // 1. Clean non-boomy spectral balance (sculpted sub, controlled 80-300 Hz mud, rich singing mids!)
-    let slope_score = (-((spectral_slope + 3.6) / 3.8).powi(2)).exp();
+    // === Musicality Gravity-Well Score [0.0 .. 1.0] (Studio-clean, melodic, consonant, evolving!) ===
+    // 1. Clean commercial mastering spectral balance (~ -4.3 dB/oct curve, low mud, smooth mids!)
+    let slope_score = (-((spectral_slope + 4.3) / 2.9).powi(2)).exp();
     let fatigue_penalty = ((fatigue_ratio - 0.22).max(0.0) * 2.2).min(0.42);
     let mud_penalty = ((mud_ratio - 0.28).max(0.0) * 1.85).min(0.48);
     let grime_penalty = ((spectral_flatness - 0.26).max(0.0) * 1.35).min(0.35);
@@ -727,11 +774,14 @@ fn reduce_and_score(
         - grime_penalty)
         .clamp(0.0, 1.0);
 
-    // 2. Tonal & harmonic beauty (rich consonance + singing harmonic clarity)
+    // 2. Tonal & harmonic beauty (Plomp-Levelt sensory consonance + harmonic clarity + chroma harmony)
+    let sensory_consonance = (1.0 - sensory_roughness).clamp(0.0, 1.0);
     let entropy_bell = (-((chroma_entropy - 0.64) / 0.26).powi(2)).exp();
-    let harmonic_score =
-        (0.42 * harmonic_ratio.sqrt() + 0.36 * chroma_consonance + 0.22 * entropy_bell)
-            .clamp(0.0, 1.0);
+    let harmonic_score = (0.35 * harmonic_ratio.sqrt()
+        + 0.28 * chroma_consonance
+        + 0.22 * sensory_consonance
+        + 0.15 * entropy_bell)
+        .clamp(0.0, 1.0);
 
     // 3. Temporal & rhythmic cohesion
     let rhythm_or_ambient = groove_periodicity

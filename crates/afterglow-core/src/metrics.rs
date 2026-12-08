@@ -63,6 +63,9 @@ pub struct FeatureVector {
     /// 4-section A-A'-B-A thematic development & return coherence (0..1).
     #[serde(default)]
     pub phrase_return: f32,
+    /// Plomp-Levelt (1965) critical-band sensory roughness (0 = pure smooth consonance, 1 = harsh beating).
+    #[serde(default)]
+    pub sensory_roughness: f32,
     pub stereo_width: f32,
     pub stereo_correlation: f32,
     pub dna_chroma_sim: f32,

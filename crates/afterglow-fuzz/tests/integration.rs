@@ -292,3 +292,50 @@ fn multi_track_source_bank_runs_end_to_end() {
     assert_eq!(report.total_evaluated, 16);
     assert!(report.total_passed > 0);
 }
+
+#[test]
+fn plomp_levelt_roughness_separates_consonant_intervals_from_low_beating() {
+    let bank = make_test_bank(1);
+    let evaluator = BatchEvaluator::new(ComputeBackend::Cpu);
+    let reference = SourceReference::from_source_bank(&bank, &evaluator, false);
+    let taste = TasteProfile::default();
+    let sr = 22050usize;
+
+    // 1. Consonant open fifth of complex harmonic tones (C4 = 261.63 Hz + G4 = 392.00 Hz)
+    let mut consonant = StereoBuffer::silence(sr as u32, sr);
+    for i in 0..sr {
+        let t = i as f32 / sr as f32;
+        let mut s = 0.0f32;
+        for h in 1..=5 {
+            let amp = 0.22 / h as f32;
+            s += amp * (std::f32::consts::TAU * 261.63 * h as f32 * t).sin();
+            s += amp * (std::f32::consts::TAU * 392.00 * h as f32 * t).sin();
+        }
+        consonant.left[i] = s;
+        consonant.right[i] = s;
+    }
+    let res_cons = evaluator.evaluate_one(&consonant, &reference, &taste);
+
+    // 2. Dissonant minor-second clash of complex harmonic tones (A4 = 440 Hz + Bb4 = 466.16 Hz)
+    // whose upper partials collide directly inside human critical bandwidths!
+    let mut rough = StereoBuffer::silence(sr as u32, sr);
+    for i in 0..sr {
+        let t = i as f32 / sr as f32;
+        let mut s = 0.0f32;
+        for h in 1..=5 {
+            let amp = 0.22 / h as f32;
+            s += amp * (std::f32::consts::TAU * 440.0 * h as f32 * t).sin();
+            s += amp * (std::f32::consts::TAU * 466.16 * h as f32 * t).sin();
+        }
+        rough.left[i] = s;
+        rough.right[i] = s;
+    }
+    let res_rough = evaluator.evaluate_one(&rough, &reference, &taste);
+
+    assert!(
+        res_rough.features.sensory_roughness > res_cons.features.sensory_roughness + 0.12,
+        "expected Plomp-Levelt roughness ({:.3}) to exceed consonant open fifth ({:.3})",
+        res_rough.features.sensory_roughness,
+        res_cons.features.sensory_roughness
+    );
+}

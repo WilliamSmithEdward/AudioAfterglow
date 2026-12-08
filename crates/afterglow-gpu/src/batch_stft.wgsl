@@ -31,7 +31,7 @@ struct FrameStats {
     rolloff_freq: f32,
     slope_val: f32,
     onset_energy: f32,
-    _reserved: f32,
+    sensory_roughness: f32,
     chroma0: f32,
     chroma1: f32,
     chroma2: f32,
@@ -160,6 +160,13 @@ fn main(
         for (var c = 0u; c < 12u; c = c + 1u) {
             ch[c] = 0.0;
         }
+        // Top 8 local spectral peaks (60..5000 Hz) for Plomp-Levelt (1965) critical-band roughness
+        var pk_hz: array<f32, 8>;
+        var pk_mag: array<f32, 8>;
+        for (var p = 0u; p < 8u; p = p + 1u) {
+            pk_hz[p] = 0.0;
+            pk_mag[p] = 0.0;
+        }
 
         for (var k = 1u; k < 256u; k = k + 1u) {
             let m = w_re[k];
@@ -196,11 +203,27 @@ fn main(
                 onset_e = onset_e + m;
             }
 
-            // Local spectral peak / narrowband screech detection.
+            // Local spectral peak / narrowband screech detection + Plomp-Levelt peak collection.
             if (k >= 2u && k < 254u) {
                 let nb = 0.25 * (w_re[k - 2u] + w_re[k - 1u] + w_re[k + 1u] + w_re[k + 2u]);
-                if (m > w_re[k - 1u] && m > w_re[k + 1u] && m > nb * 2.05) {
-                    harm_peak_e = harm_peak_e + e;
+                if (m > w_re[k - 1u] && m > w_re[k + 1u]) {
+                    if (m > nb * 2.05) {
+                        harm_peak_e = harm_peak_e + e;
+                    }
+                    if (hz >= 60.0 && hz <= 5000.0) {
+                        var min_idx = 0u;
+                        var min_val = pk_mag[0];
+                        for (var p = 1u; p < 8u; p = p + 1u) {
+                            if (pk_mag[p] < min_val) {
+                                min_val = pk_mag[p];
+                                min_idx = p;
+                            }
+                        }
+                        if (m > min_val) {
+                            pk_hz[min_idx] = hz;
+                            pk_mag[min_idx] = m;
+                        }
+                    }
                 }
                 if (hz >= 1100.0 && hz <= 9500.0 && m > 0.15) {
                     let ratio = m / max(nb, 1e-4);
@@ -232,6 +255,36 @@ fn main(
             }
         }
 
+        // Plomp-Levelt (1965) / Sethares analytical critical-band sensory roughness over top 8 peaks.
+        var max_pk = 0.0;
+        for (var p = 0u; p < 8u; p = p + 1u) {
+            if (pk_mag[p] > max_pk) {
+                max_pk = pk_mag[p];
+            }
+        }
+        let pk_thresh = max(max_pk * 0.08, 1e-4);
+        var rough_acc = 0.0;
+        var sum_pk_mag = 0.0;
+        for (var p = 0u; p < 8u; p = p + 1u) {
+            if (pk_mag[p] < pk_thresh) {
+                continue;
+            }
+            sum_pk_mag = sum_pk_mag + pk_mag[p];
+            for (var q = p + 1u; q < 8u; q = q + 1u) {
+                if (pk_mag[q] < pk_thresh) {
+                    continue;
+                }
+                let f_lo = min(pk_hz[p], pk_hz[q]);
+                let df = abs(pk_hz[p] - pk_hz[q]);
+                let s = 0.24 / (0.021 * f_lo + 19.0);
+                let x = s * df;
+                let d = max(0.0, exp(-3.5 * x) - exp(-5.75 * x)) * 5.5;
+                let w_pq = min(pk_mag[p], pk_mag[q]);
+                rough_acc = rough_acc + w_pq * d;
+            }
+        }
+        let sensory_roughness = clamp((rough_acc * 1.6) / max(sum_pk_mag, 1e-5), 0.0, 1.0);
+
         let screech_db = select(0.0, 20.0 * log(max(max_screech, 1.0)) / log(10.0), max_screech > 1.0);
         // Approximate spectral slope in dB/octave across ~3.5 octaves between low-mid and presence/air.
         let slope_db = (10.0 * log(max(high_slope_e, 1e-9) / max(low_slope_e, 1e-9)) / log(10.0)) / 3.5;
@@ -253,7 +306,7 @@ fn main(
         st.rolloff_freq = rolloff;
         st.slope_val = slope_db;
         st.onset_energy = onset_e;
-        st._reserved = 0.0;
+        st.sensory_roughness = sensory_roughness;
         st.chroma0 = ch[0];
         st.chroma1 = ch[1];
         st.chroma2 = ch[2];

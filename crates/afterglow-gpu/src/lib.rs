@@ -47,7 +47,7 @@ pub struct GpuFrameStats {
     pub rolloff_freq: f32,
     pub slope_val: f32,
     pub onset_energy: f32,
-    pub _reserved: f32,
+    pub sensory_roughness: f32,
     pub chroma: [f32; 12],
 }
 

@@ -204,40 +204,93 @@ fn apply_soft_voice_tamer(buf: &mut StereoBuffer, threshold: f32) {
     }
 }
 
-/// Master bus studio polish: remove sub-sonic rumble & dynamically tame 120-260 Hz boom if hot.
+/// Mastering Mid/Side elliptical mono-bass maker: high-passes the Side (L-R) channel below `cutoff_hz`
+/// while leaving Mid (L+R) untouched, guaranteeing strict mono phase coherence in sub/bass (< 140 Hz).
+fn apply_mono_bass_maker(buf: &mut StereoBuffer, cutoff_hz: f32) {
+    let sr = buf.sample_rate as f32;
+    let fc = cutoff_hz.clamp(60.0, 240.0);
+    let w0 = TAU * fc / sr;
+    let cos_w0 = w0.cos();
+    let alpha = w0.sin() / std::f32::consts::SQRT_2;
+
+    let b0 = (1.0 + cos_w0) * 0.5;
+    let b1 = -(1.0 + cos_w0);
+    let b2 = (1.0 + cos_w0) * 0.5;
+    let a0 = 1.0 + alpha;
+    let a1 = -2.0 * cos_w0;
+    let a2 = 1.0 - alpha;
+    let (b0, b1, b2, a1, a2) = (b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0);
+
+    let mut x1 = 0.0f32;
+    let mut x2 = 0.0f32;
+    let mut y1 = 0.0f32;
+    let mut y2 = 0.0f32;
+    for i in 0..buf.len() {
+        let mid = 0.5 * (buf.left[i] + buf.right[i]);
+        let side = 0.5 * (buf.left[i] - buf.right[i]);
+        let side_hp = b0 * side + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+        x2 = x1;
+        x1 = side;
+        y2 = y1;
+        y1 = side_hp;
+        buf.left[i] = mid + side_hp;
+        buf.right[i] = mid - side_hp;
+    }
+}
+
+/// Master bus studio polish:
+/// 1. Sub-sonic rumble HPF (30 Hz)
+/// 2. Elliptical Mid/Side mono-bass below 140 Hz (mono-compatible punchy low end)
+/// 3. Dynamic anti-mud dip (175 Hz) when low-mids pile up
+/// 4. Fletcher-Munson ear-canal presence guard (3.4 kHz) keeping high-mids velvety along the -4.5 dB/oct curve.
 fn apply_master_studio_polish(buf: &mut StereoBuffer) {
     apply_biquad_butterworth(buf, 30.0, true);
-    // Measure energy in mud zone (~100-260 Hz) vs core midrange (~350-2400 Hz) via lightweight filters.
+    apply_mono_bass_maker(buf, 140.0);
+
+    // Measure mud (~95-260 Hz), core mid (~350-2200 Hz), and Fletcher-Munson presence (~2200-5200 Hz)
     let sr = buf.sample_rate as f32;
+    let lp5200 = 1.0 - (-TAU * 5200.0_f32.min(sr * 0.42) / sr).exp();
+    let lp2200 = 1.0 - (-TAU * 2200.0 / sr).exp();
+    let lp350 = 1.0 - (-TAU * 350.0 / sr).exp();
     let lp260 = 1.0 - (-TAU * 260.0 / sr).exp();
     let lp95 = 1.0 - (-TAU * 95.0 / sr).exp();
-    let lp2400 = 1.0 - (-TAU * 2400.0 / sr).exp();
-    let lp350 = 1.0 - (-TAU * 350.0 / sr).exp();
 
+    let mut s5200 = 0.0f32;
+    let mut s2200 = 0.0f32;
+    let mut s350 = 0.0f32;
     let mut s260 = 0.0f32;
     let mut s95 = 0.0f32;
-    let mut s2400 = 0.0f32;
-    let mut s350 = 0.0f32;
     let mut mud_e = 0.0f64;
     let mut mid_e = 0.0f64;
+    let mut pres_e = 0.0f64;
 
     for i in 0..buf.len() {
         let m = 0.5 * (buf.left[i] + buf.right[i]);
+        s5200 += lp5200 * (m - s5200);
+        s2200 += lp2200 * (m - s2200);
+        s350 += lp350 * (m - s350);
         s260 += lp260 * (m - s260);
         s95 += lp95 * (m - s95);
-        s2400 += lp2400 * (m - s2400);
-        s350 += lp350 * (m - s350);
         let mud = s260 - s95;
-        let mid = s2400 - s350;
+        let mid = s2200 - s350;
+        let pres = s5200 - s2200;
         mud_e += (mud as f64) * (mud as f64);
         mid_e += (mid as f64) * (mid as f64);
+        pres_e += (pres as f64) * (pres as f64);
     }
 
-    let ratio = (mud_e / mid_e.max(1e-9)).sqrt() as f32;
-    if ratio > 0.85 {
-        // Gentle automatic studio de-mudding dip (-1.0 to -4.2 dB at 175 Hz)
-        let cut_db = -((ratio - 0.85) * 4.5).clamp(0.6, 4.2);
+    let mud_ratio = (mud_e / mid_e.max(1e-9)).sqrt() as f32;
+    if mud_ratio > 0.85 {
+        // Gentle automatic studio de-mudding dip (-0.6 to -4.2 dB at 175 Hz)
+        let cut_db = -((mud_ratio - 0.85) * 4.5).clamp(0.6, 4.2);
         apply_peaking_eq(buf, 175.0, 1.05, cut_db);
+    }
+
+    let pres_ratio = (pres_e / mid_e.max(1e-9)).sqrt() as f32;
+    if pres_ratio > 0.58 {
+        // Fletcher-Munson 3.4 kHz ear-sensitivity guard preventing upper-mid glare/fatigue
+        let cut_db = -((pres_ratio - 0.58) * 5.2).clamp(0.5, 2.6);
+        apply_peaking_eq(buf, 3400.0, 1.0, cut_db);
     }
 }
 

@@ -15,6 +15,8 @@ pub enum CorridorMetric {
     PhraseReturn,
     /// `1.0 - mud_ratio`: higher = cleaner, less boomy low-mid mix.
     MudCleanliness,
+    /// `1.0 - sensory_roughness`: higher = smoother Plomp-Levelt critical-band consonance.
+    SensoryConsonance,
     DynamicSpread,
 }
 
@@ -28,6 +30,7 @@ impl CorridorMetric {
             CorridorMetric::MelodicMotion => "melodic_motion",
             CorridorMetric::PhraseReturn => "phrase_return",
             CorridorMetric::MudCleanliness => "mud_cleanliness",
+            CorridorMetric::SensoryConsonance => "sensory_consonance",
             CorridorMetric::DynamicSpread => "dynamic_spread",
         }
     }
@@ -45,6 +48,7 @@ impl CorridorMetric {
             CorridorMetric::MelodicMotion => features.melodic_motion,
             CorridorMetric::PhraseReturn => features.phrase_return,
             CorridorMetric::MudCleanliness => (1.0 - features.mud_ratio).clamp(0.0, 1.0),
+            CorridorMetric::SensoryConsonance => (1.0 - features.sensory_roughness).clamp(0.0, 1.0),
             CorridorMetric::DynamicSpread => (features.dynamic_spread_db / 14.0).clamp(0.0, 1.0),
         }
     }
@@ -245,6 +249,14 @@ impl Invariant {
                         label: "Warm balanced tone corridor".to_string(),
                     });
                 }
+                "consonant" | "smooth" => {
+                    return Ok(Invariant::Corridor {
+                        metric: CorridorMetric::SensoryConsonance,
+                        min: 0.72,
+                        max: 1.0,
+                        label: "Plomp-Levelt sensory consonance corridor".to_string(),
+                    });
+                }
                 _ => {
                     let parts: Vec<&str> = rest.split(':').collect();
                     if parts.len() == 3 {
@@ -256,6 +268,7 @@ impl Invariant {
                             "melodic_motion" | "melody" => CorridorMetric::MelodicMotion,
                             "phrase_return" | "return" => CorridorMetric::PhraseReturn,
                             "mud_cleanliness" | "clean" => CorridorMetric::MudCleanliness,
+                            "sensory_consonance" | "consonance" => CorridorMetric::SensoryConsonance,
                             "dynamic_spread" | "dynamics" => CorridorMetric::DynamicSpread,
                             other => return Err(format!("unknown corridor metric '{other}'")),
                         };

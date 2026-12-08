@@ -367,6 +367,29 @@ pub fn discover_candidate_invariants(
             ab_wav_without: None,
         });
     }
+    let cons = (1.0 - f.sensory_roughness).clamp(0.0, 1.0);
+    if cons >= 0.72 {
+        let lo = (cons - 0.08).clamp(0.62, 0.92);
+        proposals.push(InvariantProposal {
+            id: "inv_corridor_consonance".to_string(),
+            spec: format!("corridor:sensory_consonance:{lo:.2}:1.00"),
+            invariant: Invariant::Corridor {
+                metric: CorridorMetric::SensoryConsonance,
+                min: lo,
+                max: 1.0,
+                label: format!("Plomp-Levelt consonance >= {lo:.2}"),
+            },
+            source: InvariantSource::Ablation,
+            confidence: cons.clamp(0.5, 0.95),
+            impact_score: cons * 0.40,
+            title: format!("Perceptual Corridor: Plomp-Levelt Consonance (>= {lo:.2})"),
+            explanation: format!(
+                "Baseline exhibits smooth critical-band harmonic spacing (roughness={:.2}); pinning preserves silky non-harsh harmony.",
+                f.sensory_roughness
+            ),
+            ab_wav_without: None,
+        });
+    }
     let wb_lo = (c.warmth_brightness - 0.18).clamp(0.0, 0.85);
     let wb_hi = (c.warmth_brightness + 0.18).clamp(0.15, 1.0);
     proposals.push(InvariantProposal {
@@ -476,6 +499,7 @@ pub fn mine_consensus_invariants(favorites: &[&ArchiveEntry]) -> Vec<InvariantPr
         (CorridorMetric::WarmthBrightness, "Shared Tonal Pocket"),
         (CorridorMetric::MelodicMotion, "Shared Melodic Activity"),
         (CorridorMetric::MudCleanliness, "Shared Mix Cleanliness"),
+        (CorridorMetric::SensoryConsonance, "Shared Sensory Consonance"),
         (CorridorMetric::PhraseReturn, "Shared Thematic Return"),
     ];
     for (metric, title) in metrics {
