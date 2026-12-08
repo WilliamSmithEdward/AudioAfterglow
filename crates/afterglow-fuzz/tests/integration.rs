@@ -65,9 +65,18 @@ fn parallel_fuzzing_is_bit_deterministic() {
     assert_eq!(arch1.cells.len(), arch2.cells.len());
     assert!(arch1.cells.len() >= 2, "should populate multiple gravity wells");
 
-    let keys1: Vec<_> = arch1.cells.keys().copied().collect();
-    let keys2: Vec<_> = arch2.cells.keys().copied().collect();
+    let keys1: Vec<_> = arch1.cells.keys().cloned().collect();
+    let keys2: Vec<_> = arch2.cells.keys().cloned().collect();
     assert_eq!(keys1, keys2);
+
+    // Verify full SessionState JSON serialization round-trip!
+    let mut sess = afterglow_fuzz::SessionState::new(bank.fingerprints(), 3);
+    sess.archive = arch1.clone();
+    sess.campaigns.push(rep1);
+    let encoded = serde_json::to_string(&sess).expect("session must serialize to JSON");
+    let decoded: afterglow_fuzz::SessionState =
+        serde_json::from_str(&encoded).expect("session must deserialize from JSON");
+    assert_eq!(decoded.archive.cells.len(), arch1.cells.len());
 
     // Verify rendered PCM samples of the #1 elite are 100% bit-identical!
     let top1 = &arch1.curate_diverse(1)[0].genome;

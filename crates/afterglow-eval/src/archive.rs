@@ -14,10 +14,15 @@ pub struct ArchiveEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GravityArchive {
     pub bins_per_axis: usize,
-    pub cells: BTreeMap<[usize; 4], ArchiveEntry>,
+    pub cells: BTreeMap<String, ArchiveEntry>,
     pub total_evaluated: u64,
     pub total_passed_sanitizer: u64,
     pub total_improvements: u64,
+}
+
+#[inline]
+pub fn cell_to_key(cell: [usize; 4]) -> String {
+    format!("{}_{}_{}_{}", cell[0], cell[1], cell[2], cell[3])
 }
 
 impl GravityArchive {
@@ -47,7 +52,8 @@ impl GravityArchive {
         }
         self.total_passed_sanitizer += 1;
 
-        let key = eval.coords.cell_key(self.bins_per_axis);
+        let cell = eval.coords.cell_key(self.bins_per_axis);
+        let key = cell_to_key(cell);
         let replace = match self.cells.get(&key) {
             None => true,
             Some(existing) => eval.total_fitness > existing.eval.total_fitness,
@@ -57,7 +63,7 @@ impl GravityArchive {
             self.cells.insert(
                 key,
                 ArchiveEntry {
-                    cell: key,
+                    cell,
                     genome,
                     eval,
                     times_selected: 0,
@@ -74,21 +80,22 @@ impl GravityArchive {
         if self.cells.is_empty() {
             return None;
         }
-        let keys: Vec<[usize; 4]> = self.cells.keys().copied().collect();
+        let keys: Vec<String> = self.cells.keys().cloned().collect();
         // Tournament of 4 random cells: favors high fitness + under-explored gravity wells.
-        let mut best_key = keys[rng.range_usize(0, keys.len())];
+        let mut best_idx = rng.range_usize(0, keys.len());
         let mut best_score = -1.0f32;
         for _ in 0..4 {
-            let k = keys[rng.range_usize(0, keys.len())];
-            let entry = &self.cells[&k];
+            let idx = rng.range_usize(0, keys.len());
+            let entry = &self.cells[&keys[idx]];
             let curiosity = 1.0 / (1.0 + 0.12 * entry.times_selected as f32);
             let score = entry.eval.total_fitness * (0.75 + 0.25 * curiosity);
             if score > best_score {
                 best_score = score;
-                best_key = k;
+                best_idx = idx;
             }
         }
-        if let Some(entry) = self.cells.get_mut(&best_key) {
+        let best_key = &keys[best_idx];
+        if let Some(entry) = self.cells.get_mut(best_key) {
             entry.times_selected += 1;
             Some(entry.genome.clone())
         } else {
