@@ -129,24 +129,26 @@ fn sculpt_voice_pocket(buf: &mut StereoBuffer, role: VoiceRole) {
             apply_peaking_eq(buf, 2600.0, 1.05, -2.0);
         }
         VoiceRole::Harmony => {
-            // Warm 130 Hz HPF keeps SATB chords full-bodied and lush without fighting sub-bass!
-            apply_biquad_butterworth(buf, 130.0, true);
-            apply_biquad_butterworth(buf, 6800.0, false);
+            // Warm 155 Hz HPF keeps SATB chords full-bodied and lush without fighting bass/kick!
+            apply_biquad_butterworth(buf, 155.0, true);
+            apply_biquad_butterworth(buf, 7600.0, false);
         }
         VoiceRole::Atmosphere => {
-            apply_biquad_butterworth(buf, 200.0, true);
-            apply_biquad_butterworth(buf, 6400.0, false);
+            apply_biquad_butterworth(buf, 220.0, true);
+            apply_biquad_butterworth(buf, 7000.0, false);
         }
         VoiceRole::Rhythm => {
-            apply_biquad_butterworth(buf, 44.0, true);
-            // Silky top rolloff + gentle 3.2 kHz tuck keeps organic drums warm and non-grating!
-            apply_biquad_butterworth(buf, 6600.0, false);
-            apply_peaking_eq(buf, 3200.0, 1.05, -2.0);
-            apply_peaking_eq(buf, 185.0, 1.1, -2.0);
+            apply_biquad_butterworth(buf, 42.0, true);
+            // Silky top rolloff + gentle 3.2 kHz tuck keeps organic drums airy yet non-grating!
+            apply_biquad_butterworth(buf, 7800.0, false);
+            apply_peaking_eq(buf, 3200.0, 1.05, -1.8);
+            apply_peaking_eq(buf, 185.0, 1.1, -2.2);
         }
         VoiceRole::Bass => {
             apply_biquad_butterworth(buf, 34.0, true);
-            apply_biquad_butterworth(buf, 520.0, false);
+            apply_biquad_butterworth(buf, 480.0, false);
+            // Gentle 210 Hz carve gives chords and snare breathing room above deep sub/bass!
+            apply_peaking_eq(buf, 210.0, 1.1, -2.0);
             // Keep bass cleanly centered so low end never smears stereo phase.
             for i in 0..buf.len() {
                 let m = 0.5 * (buf.left[i] + buf.right[i]);
@@ -157,9 +159,10 @@ fn sculpt_voice_pocket(buf: &mut StereoBuffer, role: VoiceRole) {
     }
 }
 
-/// Compute perceptual loudness proxy (K/mid-presence weighted RMS blended with peak awareness)
-/// so spiky bright foreground voices sit at balanced studio levels instead of blasting over pads!
-fn perceptual_voice_level(buf: &StereoBuffer) -> f32 {
+/// Compute role-aware perceptual loudness proxy so low-passed Bass/Kick voices are leveled by
+/// true full-band RMS (preventing +6..9 dB bass overboost!) while bright foreground leads use
+/// midrange presence weighting to sit cleanly inside the full-band mix.
+fn perceptual_voice_level(buf: &StereoBuffer, role: VoiceRole) -> f32 {
     if buf.is_empty() {
         return 0.0;
     }
@@ -185,8 +188,14 @@ fn perceptual_voice_level(buf: &StereoBuffer) -> f32 {
     let n = buf.len() as f64;
     let raw_rms = (sq_raw / (2.0 * n)).sqrt() as f32;
     let mid_rms = (sq_mid / n).sqrt() as f32;
-    // Perceptual blend: ears hear 420 Hz+ midrange & sharp spikes much louder than smooth sub/pads!
-    0.45 * raw_rms + 0.42 * mid_rms + 0.13 * (active_peak * 0.42)
+
+    match role {
+        VoiceRole::Bass => 0.88 * raw_rms + 0.12 * (active_peak * 0.42),
+        VoiceRole::Rhythm => 0.78 * raw_rms + 0.10 * mid_rms + 0.12 * (active_peak * 0.40),
+        VoiceRole::Harmony => 0.60 * raw_rms + 0.30 * mid_rms + 0.10 * (active_peak * 0.42),
+        VoiceRole::Melody => 0.48 * raw_rms + 0.40 * mid_rms + 0.12 * (active_peak * 0.42),
+        VoiceRole::Atmosphere => 0.55 * raw_rms + 0.35 * mid_rms + 0.10 * (active_peak * 0.42),
+    }
 }
 
 /// Gentle transparent per-voice peak tamer preventing spiky transients from overpowering the mix.
@@ -478,15 +487,15 @@ pub fn render_genome(
         // Carve clean frequency pockets so bass, chords, melody, and atmosphere never clash into mud!
         sculpt_voice_pocket(&mut vbuf, role);
 
-        // Perceptual loudness leveling matched to full-band studio role targets!
-        let p_level = perceptual_voice_level(&vbuf);
+        // Role-aware perceptual loudness leveling matched to balanced full-band studio mix targets!
+        let p_level = perceptual_voice_level(&vbuf, role);
         if p_level > 1e-5 {
             let role_target = match role {
-                VoiceRole::Melody => 0.165,
-                VoiceRole::Harmony => 0.195,
-                VoiceRole::Bass => 0.175,
-                VoiceRole::Rhythm => 0.160,
-                VoiceRole::Atmosphere => 0.165,
+                VoiceRole::Melody => 0.178,
+                VoiceRole::Harmony => 0.212,
+                VoiceRole::Bass => 0.118,
+                VoiceRole::Rhythm => 0.142,
+                VoiceRole::Atmosphere => 0.142,
             };
             let gain = (role_target / p_level).clamp(0.15, 4.5);
             for i in 0..vbuf.len() {

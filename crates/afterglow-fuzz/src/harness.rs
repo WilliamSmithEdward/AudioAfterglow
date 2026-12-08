@@ -1,6 +1,7 @@
 use crate::mutate::{crossover_genomes, mutate_genome, random_genome};
 use afterglow_core::{
-    DeterministicRng, Genome, Invariant, MacroPlugin, RejectReason, SourceBank, TasteProfile,
+    DeterministicRng, EvaluationResult, Genome, Invariant, MacroPlugin, RejectReason, SourceBank,
+    TasteProfile, VoiceRole,
 };
 use afterglow_dsp::{engine::render_genome, DspContext, RenderMode};
 use afterglow_eval::{BatchEvaluator, GravityArchive, SourceReference};
@@ -96,6 +97,11 @@ pub fn run_campaign(
     let mut reject_counts: BTreeMap<String, u64> = BTreeMap::new();
     let mut gen_stats = Vec::with_capacity(cfg.generations as usize);
 
+    let has_structural_locks = cfg
+        .active_invariants
+        .iter()
+        .any(|inv| !matches!(inv, Invariant::Corridor { .. }));
+
     // Ensure all seed genomes strictly carry any active structural invariants!
     let mut locked_seeds = cfg.seed_genomes.clone();
     for s in &mut locked_seeds {
@@ -115,7 +121,8 @@ pub fn run_campaign(
             taste,
             &cfg.active_invariants,
         );
-        for (g, ev) in locked_seeds.iter().cloned().zip(seed_evals.into_iter()) {
+        for (g, mut ev) in locked_seeds.iter().cloned().zip(seed_evals.into_iter()) {
+            apply_ensemble_cohesion_shaping(&g, &mut ev, has_structural_locks);
             archive.insert(g, ev);
         }
     }
@@ -237,11 +244,12 @@ pub fn run_campaign(
 
         let mut gen_passed = 0usize;
         let mut gen_imp = 0usize;
-        for (genome, eval) in candidates.into_iter().zip(evals.into_iter()) {
+        for (genome, mut eval) in candidates.into_iter().zip(evals.into_iter()) {
             total_eval += 1;
             if eval.sanitizer.passed {
                 gen_passed += 1;
                 total_pass += 1;
+                apply_ensemble_cohesion_shaping(&genome, &mut eval, has_structural_locks);
                 if archive.insert(genome, eval) {
                     gen_imp += 1;
                     total_imp += 1;
@@ -294,6 +302,66 @@ pub fn run_campaign(
         reject_counts,
         generations: gen_stats,
     }
+}
+
+/// Reward complete, well-rounded multi-role full-band ensembles (Melody + Harmony + Bass + Rhythm
+/// + optional Atmosphere/2nd Harmony) and discourage degenerate single-generator clones (e.g. 3x
+/// identical pads) while leaving explicitly locked invariant experiments untouched.
+fn apply_ensemble_cohesion_shaping(
+    genome: &Genome,
+    eval: &mut EvaluationResult,
+    has_structural_locks: bool,
+) {
+    if !eval.sanitizer.passed || has_structural_locks {
+        return;
+    }
+    let has_mel = genome
+        .voices
+        .iter()
+        .any(|v| v.effective_role() == VoiceRole::Melody);
+    let has_harm = genome
+        .voices
+        .iter()
+        .any(|v| v.effective_role() == VoiceRole::Harmony);
+    let has_bass = genome
+        .voices
+        .iter()
+        .any(|v| v.effective_role() == VoiceRole::Bass);
+    let has_rhythm = genome
+        .voices
+        .iter()
+        .any(|v| v.effective_role() == VoiceRole::Rhythm);
+    let core_roles =
+        (has_mel as usize) + (has_harm as usize) + (has_bass as usize) + (has_rhythm as usize);
+
+    let mut gen_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for v in &genome.voices {
+        *gen_counts.entry(v.generator_kind_name()).or_insert(0) += 1;
+    }
+    let max_dup = gen_counts.values().copied().max().unwrap_or(0);
+
+    let role_mult = match core_roles {
+        4 => 1.0,
+        3 => 0.90,
+        2 => 0.78,
+        _ => 0.64,
+    };
+    let dup_mult = match max_dup {
+        0 | 1 => 1.0,
+        2 => 0.85,
+        _ => 0.68,
+    };
+    let full_band_bonus = if core_roles == 4 && max_dup == 1 {
+        if genome.voices.len() >= 5 {
+            0.055
+        } else {
+            0.040
+        }
+    } else {
+        0.0
+    };
+
+    eval.total_fitness = ((eval.total_fitness * role_mult * dup_mult) + full_band_bonus).max(0.0);
 }
 
 fn reject_label(r: RejectReason) -> &'static str {

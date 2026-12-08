@@ -657,7 +657,21 @@ fn reduce_and_score(
         .clamp(0.0, 1.0);
 
     let fps = buf.sample_rate as f32 / hop_size.max(1) as f32;
-    let (groove_periodicity, onset_density_hz) = compute_groove_metrics(&onset_env, fps);
+    let (full_groove, full_onset_density) = compute_groove_metrics(&onset_env, fps);
+    // On 60s+ full songs with dreamy drumless Intros, Bridges & Outros, also measure the active
+    // groove core (22%..68% Verse/PreChorus/Chorus) so genuine song dynamics don't damp groove score!
+    let (groove_periodicity, onset_density_hz) =
+        if buf.duration_secs() >= 30.0 && onset_env.len() >= 64 {
+            let lo = onset_env.len() * 22 / 100;
+            let hi = onset_env.len() * 68 / 100;
+            let (core_groove, core_density) = compute_groove_metrics(&onset_env[lo..hi], fps);
+            (
+                full_groove.max(core_groove),
+                full_onset_density.max(core_density * 0.85),
+            )
+        } else {
+            (full_groove, full_onset_density)
+        };
 
     let h1_sum: f64 = half1_bands.iter().sum::<f64>().max(1e-9);
     let h2_sum: f64 = half2_bands.iter().sum::<f64>().max(1e-9);
@@ -787,8 +801,8 @@ fn reduce_and_score(
     }
 
     // === Musicality Gravity-Well Score [0.0 .. 1.0] (Studio-clean, melodic, consonant, evolving!) ===
-    // 1. Clean commercial mastering spectral balance (~ -4.3 dB/oct curve, low mud, smooth mids!)
-    let slope_score = (-((spectral_slope + 4.3) / 2.9).powi(2)).exp();
+    // 1. Clean warm mastering spectral balance (~ -5.1 dB/oct curve, low mud, smooth lush mids!)
+    let slope_score = (-((spectral_slope + 5.1) / 3.4).powi(2)).exp();
     let fatigue_penalty = ((fatigue_ratio - 0.22).max(0.0) * 2.2).min(0.42);
     let mud_penalty = ((mud_ratio - 0.28).max(0.0) * 1.85).min(0.48);
     let grime_penalty = ((spectral_flatness - 0.26).max(0.0) * 1.35).min(0.35);

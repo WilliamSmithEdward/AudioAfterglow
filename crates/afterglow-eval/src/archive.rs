@@ -112,8 +112,8 @@ impl GravityArchive {
         let mut sorted: Vec<&ArchiveEntry> = self.cells.values().collect();
         sorted.sort_by(|a, b| b.eval.total_fitness.total_cmp(&a.eval.total_fitness));
 
-        // Consider the top pool of strong elites so every curated piece genuinely vibes!
-        let pool_len = (count * 5).clamp(count, sorted.len());
+        // Consider a generous pool of strong elites so every curated song is genuinely distinct!
+        let pool_len = (count * 8).clamp(count, sorted.len());
         let pool = &sorted[..pool_len];
 
         let mut picked: Vec<&ArchiveEntry> = Vec::with_capacity(count);
@@ -121,23 +121,29 @@ impl GravityArchive {
 
         while picked.len() < count && picked.len() < pool.len() {
             let mut best_idx = None;
-            let mut best_obj = -1.0f32;
+            let mut best_obj = f32::NEG_INFINITY;
 
             for (idx, cand) in pool.iter().enumerate() {
                 if picked.iter().any(|p| p.genome.id == cand.genome.id) {
                     continue;
                 }
                 let mut min_dist = f32::MAX;
+                let mut is_near_clone = false;
                 for p in &picked {
                     let c_dist = coords_dist(&cand.eval.coords, &p.eval.coords);
-                    let g_dist = generator_jaccard_dist(&cand.genome, &p.genome);
-                    let combined = 0.65 * c_dist + 0.35 * g_dist;
+                    let m_dist = musical_identity_dist(&cand.genome, &p.genome);
+                    let combined = 0.38 * c_dist + 0.62 * m_dist;
                     if combined < min_dist {
                         min_dist = combined;
                     }
+                    if same_song_archetype(&cand.genome, &p.genome) {
+                        is_near_clone = true;
+                    }
                 }
-                // Balance high fitness with strong acoustic + structural timbral diversity!
-                let obj = cand.eval.total_fitness * 0.56 + min_dist * 0.44;
+                // Balance high fitness with strong musical, harmonic & timbral diversity —
+                // strongly suppress near-clones from the same evolutionary lineage!
+                let clone_pen = if is_near_clone { 0.28 } else { 0.0 };
+                let obj = cand.eval.total_fitness * 0.52 + min_dist * 0.48 - clone_pen;
                 if obj > best_obj {
                     best_obj = obj;
                     best_idx = Some(idx);
@@ -167,14 +173,56 @@ fn coords_dist(a: &afterglow_core::GravityCoords, b: &afterglow_core::GravityCoo
     (dw * dw + dg * dg + dh * dh + dd * dd).sqrt() * 0.5
 }
 
-fn generator_jaccard_dist(a: &Genome, b: &Genome) -> f32 {
-    let mut sa: Vec<&str> = a.voices.iter().map(|v| v.generator_kind_name()).collect();
-    let mut sb: Vec<&str> = b.voices.iter().map(|v| v.generator_kind_name()).collect();
-    sa.sort_unstable();
-    sa.dedup();
-    sb.sort_unstable();
-    sb.dedup();
-    let inter = sa.iter().filter(|x| sb.contains(x)).count();
-    let union = (sa.len() + sb.len() - inter).max(1);
-    1.0 - (inter as f32 / union as f32)
+fn generator_multiset_dist(a: &Genome, b: &Genome) -> f32 {
+    let mut ca: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut cb: BTreeMap<&str, usize> = BTreeMap::new();
+    for v in &a.voices {
+        *ca.entry(v.generator_kind_name()).or_insert(0) += 1;
+    }
+    for v in &b.voices {
+        *cb.entry(v.generator_kind_name()).or_insert(0) += 1;
+    }
+    let mut inter = 0usize;
+    let mut union = 0usize;
+    let mut all_keys: Vec<&str> = ca.keys().chain(cb.keys()).copied().collect();
+    all_keys.sort_unstable();
+    all_keys.dedup();
+    for k in all_keys {
+        let va = ca.get(k).copied().unwrap_or(0);
+        let vb = cb.get(k).copied().unwrap_or(0);
+        inter += va.min(vb);
+        union += va.max(vb);
+    }
+    1.0 - (inter as f32 / union.max(1) as f32)
+}
+
+fn musical_identity_dist(a: &Genome, b: &Genome) -> f32 {
+    let prog_diff = if a.arrangement.chord_progression != b.arrangement.chord_progression {
+        1.0
+    } else {
+        0.0
+    };
+    let scale_diff = if a.scale_mode != b.scale_mode { 1.0 } else { 0.0 };
+    let form_diff = if a.arrangement.form != b.arrangement.form {
+        1.0
+    } else {
+        0.0
+    };
+    let tempo_key_diff = if (a.tempo_mult - b.tempo_mult).abs() > 0.02
+        || (a.pitch_transpose_semitones - b.pitch_transpose_semitones).abs() > 0.5
+    {
+        1.0
+    } else {
+        0.0
+    };
+    let gen_diff = generator_multiset_dist(a, b);
+    (0.30 * prog_diff + 0.20 * scale_diff + 0.12 * form_diff + 0.13 * tempo_key_diff + 0.25 * gen_diff)
+        .clamp(0.0, 1.0)
+}
+
+fn same_song_archetype(a: &Genome, b: &Genome) -> bool {
+    a.scale_mode == b.scale_mode
+        && a.arrangement.chord_progression == b.arrangement.chord_progression
+        && (a.tempo_mult - b.tempo_mult).abs() < 0.02
+        && generator_multiset_dist(a, b) < 0.20
 }

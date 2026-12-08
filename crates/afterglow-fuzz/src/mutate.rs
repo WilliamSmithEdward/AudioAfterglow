@@ -116,7 +116,9 @@ pub fn random_genome(
             master_chain: chosen.master_chain.clone(),
             plugins_used: vec![chosen.name.clone()],
         };
-        g = mutate_genome(&g, generation, cand_idx, n_src, plugins, 0.30, taste, rng);
+        // Round out legacy 2-3 voice texture plugins into complete 4-5 voice full-song bands!
+        ensure_full_band_ensemble(&mut g, n_src, taste, rng);
+        g = mutate_genome(&g, generation, cand_idx, n_src, plugins, 0.28, taste, rng);
         g.master_seed =
             DeterministicRng::from_seed(master_seed, "genome_seed", &[generation as u64, cand_idx])
                 .next_u64();
@@ -129,21 +131,32 @@ pub fn random_genome(
     let scale_mode = *rng.choose(SCALE_MODES).unwrap_or(&ScaleMode::SourceDetected);
     let arrangement = random_arrangement(rng);
 
-    // Build a full, cohesive 5-voice studio song ensemble:
-    // Slot 0 = Singing 4-Bar Melody, Slot 1 = Warm Harmony (Modal Harp / Tape Rhodes Chords),
+    // Build a complete, well-rounded 4-5 voice studio song ensemble with zero generator spam:
+    // Slot 0 = Singing 4-Bar Melody, Slot 1 = Warm Harmony (Chords or Modal Harp),
     // Slot 2 = Kick-Locked Walking Bass, Slot 3 = Cohesive Organic Tape Drums,
-    // Slot 4 = Dreamy Source-DNA Atmosphere!
-    let num_voices = if rng.chance(0.75) { 5 } else { 4 };
+    // Slot 4 = Dreamy Source-DNA Atmosphere (or complementary 2nd Harmony texture)!
+    let num_voices = if rng.chance(0.82) { 5 } else { 4 };
+    let mut role_plan = vec![
+        VoiceRole::Melody,
+        VoiceRole::Harmony,
+        VoiceRole::Bass,
+        VoiceRole::Rhythm,
+    ];
+    if num_voices == 5 {
+        role_plan.push(if rng.chance(0.72) {
+            VoiceRole::Atmosphere
+        } else {
+            VoiceRole::Harmony
+        });
+    }
     let mut voices: Vec<VoiceSpec> = Vec::with_capacity(num_voices);
-    for v_idx in 0..num_voices {
-        let allow_mel = !voices
-            .iter()
-            .any(|v| matches!(v.generator, GeneratorNode::MelodicMotif { .. }));
-        let mut v = random_voice(v_idx, n_src, allow_mel, taste, rng);
+    for (v_idx, role) in role_plan.into_iter().enumerate() {
+        let used_kinds: Vec<&str> = voices.iter().map(|v| v.generator_kind_name()).collect();
+        let mut v = random_voice_for_role(v_idx, role, n_src, &used_kinds, taste, rng);
         if v_idx == 1 && rng.chance(0.24) {
-            // Subtle breathing sidechain from rhythm/bass when present
+            // Subtle breathing sidechain from rhythm onto harmony
             v.sidechain_from = Some(3.min(num_voices - 1));
-            v.sidechain_depth = rng.range_f32(0.12, 0.30);
+            v.sidechain_depth = rng.range_f32(0.12, 0.28);
         }
         voices.push(v);
     }
@@ -209,27 +222,86 @@ pub fn random_genome(
     g
 }
 
-fn random_voice(
-    v_idx: usize,
+fn first_missing_core_role(voices: &[VoiceSpec]) -> Option<VoiceRole> {
+    for role in [
+        VoiceRole::Melody,
+        VoiceRole::Harmony,
+        VoiceRole::Bass,
+        VoiceRole::Rhythm,
+    ] {
+        if !voices.iter().any(|v| v.effective_role() == role) {
+            return Some(role);
+        }
+    }
+    None
+}
+
+fn ensure_full_band_ensemble(
+    g: &mut Genome,
     num_sources: usize,
-    allow_melodic_motif: bool,
     taste: &TasteProfile,
     rng: &mut DeterministicRng,
-) -> VoiceSpec {
-    let source_id = rng.range_usize(0, num_sources.max(1));
-    let generator = random_generator(v_idx, num_sources, allow_melodic_motif, taste, rng);
-    let role = VoiceRole::infer_from_generator(&generator);
-    let stem = match generator {
+) {
+    // Only fill missing core roles when no voice locks constrain the ensemble.
+    if g.voices.iter().any(|v| v.locked || v.generator_locked) {
+        return;
+    }
+    while let Some(missing) = first_missing_core_role(&g.voices) {
+        let used_kinds: Vec<&str> = g.voices.iter().map(|v| v.generator_kind_name()).collect();
+        if g.voices.len() < 5 {
+            let v_idx = g.voices.len();
+            let nv = random_voice_for_role(v_idx, missing, num_sources, &used_kinds, taste, rng);
+            g.voices.push(nv);
+        } else {
+            // Replace a duplicate-role voice (or extra Atmosphere) so all 4 core band pillars exist!
+            let replace_idx = (0..g.voices.len())
+                .find(|&idx| {
+                    let r = g.voices[idx].effective_role();
+                    let count = g.voices.iter().filter(|v| v.effective_role() == r).count();
+                    count > 1 || r == VoiceRole::Atmosphere
+                });
+            if let Some(idx) = replace_idx {
+                let other_kinds: Vec<&str> = g
+                    .voices
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| j != idx)
+                    .map(|(_, v)| v.generator_kind_name())
+                    .collect();
+                g.voices[idx] =
+                    random_voice_for_role(idx, missing, num_sources, &other_kinds, taste, rng);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+fn default_stem_for_generator(generator: &GeneratorNode) -> StemKind {
+    match generator {
         GeneratorNode::BeatSlicer { .. } => StemKind::Percussive,
         GeneratorNode::ModalResonator { .. }
         | GeneratorNode::MelodicMotif { .. }
         | GeneratorNode::ChordWeaver { .. }
         | GeneratorNode::SpectralStretch { .. }
         | GeneratorNode::GranularCloud { .. }
-        | GeneratorNode::DirectVarispeed { .. } => StemKind::Harmonic,
+        | GeneratorNode::DirectVarispeed { .. }
+        | GeneratorNode::SpectralVocoder { .. } => StemKind::Harmonic,
         GeneratorNode::BassGroove { .. } | GeneratorNode::SubHarmonicPulse { .. } => StemKind::Full,
-        GeneratorNode::SpectralVocoder { .. } => StemKind::Harmonic,
-    };
+    }
+}
+
+fn random_voice_for_role(
+    v_idx: usize,
+    role: VoiceRole,
+    num_sources: usize,
+    exclude_kinds: &[&str],
+    taste: &TasteProfile,
+    rng: &mut DeterministicRng,
+) -> VoiceSpec {
+    let source_id = rng.range_usize(0, num_sources.max(1));
+    let generator = random_generator_for_role(role, num_sources, exclude_kinds, taste, rng);
+    let stem = default_stem_for_generator(&generator);
 
     // Keep bass clean (0-1 gentle effect); melodic/harmony/atmosphere get 1-2 lush effects (never stacked SVFs!).
     let fx_count = if role == VoiceRole::Bass {
@@ -264,11 +336,11 @@ fn random_voice(
         _ => rng.range_f32(-0.48, 0.48),
     };
     let gain_db = match role {
-        VoiceRole::Melody => rng.range_f32(-3.0, -0.5),
-        VoiceRole::Harmony => rng.range_f32(-1.5, 1.0),
-        VoiceRole::Bass => rng.range_f32(-2.5, 0.0),
-        VoiceRole::Rhythm => rng.range_f32(-3.0, 0.0),
-        VoiceRole::Atmosphere => rng.range_f32(-3.5, -0.5),
+        VoiceRole::Melody => rng.range_f32(-2.5, -0.5),
+        VoiceRole::Harmony => rng.range_f32(-1.0, 1.0),
+        VoiceRole::Bass => rng.range_f32(-2.2, 0.0),
+        VoiceRole::Rhythm => rng.range_f32(-2.5, 0.0),
+        VoiceRole::Atmosphere => rng.range_f32(-3.5, -0.8),
     };
 
     VoiceSpec {
@@ -300,10 +372,10 @@ fn weighted_pick_idx(weights: &[f32], rng: &mut DeterministicRng) -> usize {
     weights.len().saturating_sub(1)
 }
 
-fn random_generator(
-    v_idx: usize,
+fn random_generator_for_role(
+    role: VoiceRole,
     num_sources: usize,
-    allow_melodic_motif: bool,
+    exclude_kinds: &[&str],
     taste: &TasteProfile,
     rng: &mut DeterministicRng,
 ) -> GeneratorNode {
@@ -319,66 +391,41 @@ fn random_generator(
         "chord_weaver",
         "bass_groove",
     ];
-    // Role-structured full-song ensemble weights: guarantees lush melody + voice-led chords +
-    // walking bass + melody-locked organic groove + silky source-DNA atmosphere!
-    let mut weights = [0.55f32, 0.90, 0.95, 1.05, 0.85, 0.35, 0.30, 1.85, 2.35, 1.65];
-    match v_idx {
-        0 => {
-            // Slot 0: Primary Singing Melodic Theme
-            weights[7] *= 3.8; // MelodicMotif
-            weights[4] *= 0.9; // ModalResonator
-            weights[8] *= 0.8; // ChordWeaver
-            weights[1] *= 0.15;
-            weights[9] *= 0.15;
-        }
-        1 => {
-            // Slot 1: Dreamy Harmonic Bed (Modal Harp or Tape-Fused Rhodes Chords — never static dry pad!)
-            weights[4] *= 3.4; // ModalResonator (shimmering chord-tracking source harp)
-            weights[8] *= 2.8; // ChordWeaver (groove-locked tape Rhodes)
-            weights[3] *= 0.8; // SpectralStretch
-            weights[1] *= 0.10;
-            weights[9] *= 0.10;
-        }
-        2 => {
-            // Slot 2: Clean Warm Melodic Bass Foundation
-            weights[9] *= 4.2; // BassGroove
-            weights[6] *= 0.8; // SubHarmonicPulse
-            weights[8] *= 0.25;
-            weights[1] *= 0.25;
-        }
-        3 => {
-            // Slot 3: Cohesive Melody-Locked Organic Groove
-            weights[1] *= 4.6; // Organic Groove (BeatSlicer)
-            weights[3] *= 0.7; // SpectralStretch
-            weights[2] *= 0.6; // GranularCloud
-        }
-        _ => {
-            // Slot 4+: Silky Source-DNA Atmospheric Horizon gluing back to the input track!
-            weights[3] *= 2.8; // SpectralStretch
-            weights[0] *= 2.2; // DirectVarispeed (de-transiented harmonic DNA)
-            weights[2] *= 1.9; // GranularCloud
-            weights[8] *= 0.9; // Secondary ChordWeaver pad
-            weights[1] *= 0.2;
-            weights[9] *= 0.2;
-        }
-    }
+    // Strictly role-coherent generator pools so Melody stays singing, Harmony stays lush,
+    // Bass stays grounded, Rhythm stays locked to SharedGroove, and Atmosphere stays dreamy!
+    let mut weights = match role {
+        VoiceRole::Melody => [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0],
+        VoiceRole::Harmony => [0.0f32, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 3.0, 0.0],
+        VoiceRole::Bass => [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.85, 0.0, 0.0, 4.2],
+        VoiceRole::Rhythm => [0.0f32, 5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        VoiceRole::Atmosphere => [1.75f32, 0.0, 1.55, 1.85, 0.0, 0.55, 0.0, 0.0, 0.0, 0.0],
+    };
+    let fallback_idx = match role {
+        VoiceRole::Melody => 7,
+        VoiceRole::Harmony => 8,
+        VoiceRole::Bass => 9,
+        VoiceRole::Rhythm => 1,
+        VoiceRole::Atmosphere => 0,
+    };
+
     for (i, name) in base_names.iter().enumerate() {
-        if let Some(&bias) = taste.operator_biases.get(*name) {
-            weights[i] *= bias;
+        if weights[i] > 0.0 {
+            if let Some(&bias) = taste.operator_biases.get(*name) {
+                weights[i] *= bias;
+            }
+            if exclude_kinds.contains(name) {
+                weights[i] = 0.0;
+            }
         }
-    }
-    if !allow_melodic_motif {
-        // Hard-prevent two competing MelodicMotif voices in the same genome!
-        weights[7] = 0.0;
     }
 
     let picked = {
         let sum: f32 = weights.iter().map(|&w| w.max(0.0)).sum();
         if sum <= 1e-6 {
-            8
+            fallback_idx
         } else {
             let mut t = rng.f32() * sum;
-            let mut idx = 8;
+            let mut idx = fallback_idx;
             for (i, &w) in weights.iter().enumerate() {
                 if w <= 0.0 {
                     continue;
@@ -735,7 +782,8 @@ pub fn mutate_genome(
                 mutate_effect_chain(&mut g.master_chain, 3, VoiceRole::Atmosphere, taste, rng);
             }
         } else if roll < 0.93 {
-            // Swap generator or macro curve on a voice that is NEITHER locked NOR generator_locked!
+            // Role-preserving generator swap or macro curve mutation on an unlocked voice
+            // (never collapses a full-band role into duplicate spectral_stretch spam!)
             let swappable: Vec<usize> = g
                 .voices
                 .iter()
@@ -744,63 +792,92 @@ pub fn mutate_genome(
                 .map(|(i, _)| i)
                 .collect();
             if let Some(&vi) = rng.choose(&swappable) {
-                if !plugins.is_empty() && rng.chance(0.28) {
-                    if let Some(p) = rng.choose(plugins) {
-                        if let Some(pv) = rng.choose(&p.voices) {
-                            let mut nv = pv.clone();
-                            nv.locked = false;
-                            nv.generator_locked = false;
-                            nv.source_id %= num_sources.max(1);
-                            if nv.role.is_none() {
-                                nv.role = Some(VoiceRole::infer_from_generator(&nv.generator));
-                            }
-                            g.voices[vi] = nv;
-                            if !g.plugins_used.contains(&p.name) {
-                                g.plugins_used.push(p.name.clone());
-                            }
+                let cur_role = g.voices[vi].effective_role();
+                let same_role_count = g
+                    .voices
+                    .iter()
+                    .filter(|v| v.effective_role() == cur_role)
+                    .count();
+                // If a core role is missing and this slot isn't the sole owner of a core role, repair it!
+                let target_role = if let Some(missing) = first_missing_core_role(&g.voices) {
+                    if same_role_count > 1 || cur_role == VoiceRole::Atmosphere {
+                        missing
+                    } else {
+                        cur_role
+                    }
+                } else {
+                    cur_role
+                };
+                let other_kinds: Vec<String> = g
+                    .voices
+                    .iter()
+                    .enumerate()
+                    .filter(|&(idx, _)| idx != vi)
+                    .map(|(_, v)| v.generator_kind_name().to_string())
+                    .collect();
+                let other_refs: Vec<&str> = other_kinds.iter().map(|s| s.as_str()).collect();
+
+                if !plugins.is_empty() && rng.chance(0.30) {
+                    // Only transplant plugin voices matching target_role and not duplicating existing generators!
+                    let matching_pvs: Vec<(&str, &VoiceSpec)> = plugins
+                        .iter()
+                        .flat_map(|p| p.voices.iter().map(move |v| (p.name.as_str(), v)))
+                        .filter(|(_, pv)| {
+                            pv.effective_role() == target_role
+                                && !other_refs.contains(&pv.generator_kind_name())
+                        })
+                        .collect();
+                    if let Some(&(pname, pv)) = rng.choose(&matching_pvs) {
+                        let mut nv = pv.clone();
+                        nv.locked = false;
+                        nv.generator_locked = false;
+                        nv.source_id %= num_sources.max(1);
+                        nv.role = Some(target_role);
+                        g.voices[vi] = nv;
+                        if !g.plugins_used.iter().any(|p| p == pname) {
+                            g.plugins_used.push(pname.to_string());
                         }
                     }
                 } else if rng.chance(0.65) {
-                    let other_has_mel = g.voices.iter().enumerate().any(|(idx, v)| {
-                        idx != vi && matches!(v.generator, GeneratorNode::MelodicMotif { .. })
-                    });
-                    let new_gen = random_generator(vi, num_sources, !other_has_mel, taste, rng);
-                    g.voices[vi].role = Some(VoiceRole::infer_from_generator(&new_gen));
+                    let new_gen = random_generator_for_role(
+                        target_role,
+                        num_sources,
+                        &other_refs,
+                        taste,
+                        rng,
+                    );
+                    g.voices[vi].role = Some(target_role);
+                    g.voices[vi].stem = default_stem_for_generator(&new_gen);
                     g.voices[vi].generator = new_gen;
                 } else {
                     g.voices[vi].macro_curve = random_macro_curve(rng);
                 }
             }
         } else {
-            // Add or prune an unlocked voice (keeping full 4..=5 voice ensemble richness!)
-            if g.voices.len() < 5 && rng.chance(0.68) {
-                let allow_mel = !g
+            // Add a missing band role / lush 5th layer, or prune ONLY redundant/optional layers
+            // (never deletes the sole Melody, Harmony, Bass, or Rhythm voice!)
+            if g.voices.len() < 5 && rng.chance(0.75) {
+                let role = first_missing_core_role(&g.voices).unwrap_or_else(|| {
+                    if rng.chance(0.72) {
+                        VoiceRole::Atmosphere
+                    } else {
+                        VoiceRole::Harmony
+                    }
+                });
+                let used_kinds: Vec<String> = g
                     .voices
                     .iter()
-                    .any(|v| matches!(v.generator, GeneratorNode::MelodicMotif { .. }));
-                // Pick a missing ensemble role slot when adding a new voice so the band fills out!
-                let has_harm = g
-                    .voices
-                    .iter()
-                    .any(|v| v.effective_role() == VoiceRole::Harmony);
-                let has_bass = g
-                    .voices
-                    .iter()
-                    .any(|v| v.effective_role() == VoiceRole::Bass);
-                let has_rhythm = g
-                    .voices
-                    .iter()
-                    .any(|v| v.effective_role() == VoiceRole::Rhythm);
-                let slot_hint = if !has_harm {
-                    1
-                } else if !has_bass {
-                    2
-                } else if !has_rhythm {
-                    3
-                } else {
-                    4
-                };
-                let nv = random_voice(slot_hint, num_sources, allow_mel, taste, rng);
+                    .map(|v| v.generator_kind_name().to_string())
+                    .collect();
+                let used_refs: Vec<&str> = used_kinds.iter().map(|s| s.as_str()).collect();
+                let nv = random_voice_for_role(
+                    g.voices.len(),
+                    role,
+                    num_sources,
+                    &used_refs,
+                    taste,
+                    rng,
+                );
                 g.voices.push(nv);
             } else if g.voices.len() > 4 {
                 let removable: Vec<usize> = g
@@ -808,10 +885,12 @@ pub fn mutate_genome(
                     .iter()
                     .enumerate()
                     .filter(|(_, v)| {
-                        !v.locked
-                            && !v.generator_locked
-                            && v.effective_role() != VoiceRole::Melody
-                            && v.effective_role() != VoiceRole::Harmony
+                        if v.locked || v.generator_locked {
+                            return false;
+                        }
+                        let r = v.effective_role();
+                        let count = g.voices.iter().filter(|x| x.effective_role() == r).count();
+                        r == VoiceRole::Atmosphere || count > 1
                     })
                     .map(|(i, _)| i)
                     .collect();
@@ -1243,29 +1322,36 @@ pub fn crossover_genomes(
             }
         }
         if rng.chance(0.48) && !parent_b.voices.is_empty() {
-            // Role-matched recombination: cross Melody with Melody, Harmony with Harmony,
-            // Bass with Bass, Rhythm with Rhythm so full-band balance stays intact!
-            let desired_role = child.voices.get(i).map(|v| v.effective_role());
+            // Strict role-matched & anti-duplicate recombination: cross Melody with Melody,
+            // Harmony with Harmony, Bass with Bass, Rhythm with Rhythm, Atmosphere with Atmosphere!
+            let desired_role = child
+                .voices
+                .get(i)
+                .map(|v| v.effective_role())
+                .or_else(|| first_missing_core_role(&child.voices))
+                .unwrap_or(VoiceRole::Atmosphere);
+            let other_kinds: Vec<&str> = child
+                .voices
+                .iter()
+                .enumerate()
+                .filter(|&(idx, _)| idx != i)
+                .map(|(_, v)| v.generator_kind_name())
+                .collect();
             let role_matches: Vec<&VoiceSpec> = parent_b
                 .voices
                 .iter()
-                .filter(|vb| desired_role.map(|r| vb.effective_role() == r).unwrap_or(true))
+                .filter(|vb| {
+                    vb.effective_role() == desired_role
+                        && !other_kinds.contains(&vb.generator_kind_name())
+                })
                 .collect();
-            let pick_b = if !role_matches.is_empty() {
-                *rng.choose(&role_matches).unwrap()
-            } else {
-                &parent_b.voices[rng.range_usize(0, parent_b.voices.len())]
-            };
-            // Avoid duplicating MelodicMotif across crossover children
-            let already_has_mel = child.voices.iter().enumerate().any(|(idx, v)| {
-                idx != i && matches!(v.generator, GeneratorNode::MelodicMotif { .. })
-            });
-            if already_has_mel && matches!(pick_b.generator, GeneratorNode::MelodicMotif { .. }) {
+            let Some(&pick_b) = rng.choose(&role_matches) else {
                 continue;
-            }
+            };
             let mut imported = pick_b.clone();
             imported.locked = false;
             imported.generator_locked = false;
+            imported.role = Some(desired_role);
             imported.name = format!("voice_{i}");
             if i < child.voices.len() {
                 child.voices[i] = imported;

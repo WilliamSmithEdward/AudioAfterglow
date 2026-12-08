@@ -339,3 +339,56 @@ fn plomp_levelt_roughness_separates_consonant_intervals_from_low_beating() {
         res_cons.features.sensory_roughness
     );
 }
+
+#[test]
+fn full_band_roles_and_no_generator_spam_preserved_across_evolution() {
+    use afterglow_core::{DeterministicRng, VoiceRole};
+    use afterglow_fuzz::{crossover_genomes, mutate_genome, random_genome};
+    use std::collections::BTreeMap;
+
+    let taste = TasteProfile::default();
+    let fps = vec!["fp0".to_string()];
+    let mut rng = DeterministicRng::from_seed(9090, "band_integrity_test", &[]);
+
+    let assert_complete_band = |g: &afterglow_core::Genome, ctx: &str| {
+        for role in [
+            VoiceRole::Melody,
+            VoiceRole::Harmony,
+            VoiceRole::Bass,
+            VoiceRole::Rhythm,
+        ] {
+            assert!(
+                g.voices.iter().any(|v| v.effective_role() == role),
+                "{ctx}: missing core role {role:?} in voices {:?}",
+                g.voices
+                    .iter()
+                    .map(|v| (v.effective_role(), v.generator_kind_name()))
+                    .collect::<Vec<_>>()
+            );
+        }
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for v in &g.voices {
+            *counts.entry(v.generator_kind_name()).or_insert(0) += 1;
+        }
+        let max_dup = counts.values().copied().max().unwrap_or(0);
+        assert!(
+            max_dup <= 1,
+            "{ctx}: duplicate generator spam detected: {counts:?}"
+        );
+    };
+
+    let mut parent_a = random_genome(9090, 0, 0, 1, &fps, &[], &taste, &mut rng);
+    let parent_b = random_genome(9090, 0, 1, 1, &fps, &[], &taste, &mut rng);
+    assert_complete_band(&parent_a, "random_genome_a");
+    assert_complete_band(&parent_b, "random_genome_b");
+
+    for step in 1..=30u32 {
+        parent_a = mutate_genome(&parent_a, step, step as u64, 1, &[], 0.85, &taste, &mut rng);
+        assert_complete_band(&parent_a, &format!("mutate_step_{step}"));
+    }
+
+    for step in 1..=15u32 {
+        let child = crossover_genomes(&parent_a, &parent_b, 31, step as u64, &mut rng);
+        assert_complete_band(&child, &format!("crossover_{step}"));
+    }
+}

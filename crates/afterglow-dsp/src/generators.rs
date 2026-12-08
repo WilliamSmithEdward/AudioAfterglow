@@ -620,7 +620,7 @@ fn render_melodic_motif(
         .min(step_frames / 4);
     let total_bars = (target_frames / bar_frames).max(1);
 
-    let wt = build_source_dna_wavetable(harm_src, sample_rate, planner, 1.85);
+    let wt = build_source_dna_wavetable(harm_src, sample_rate, planner, 1.55);
     let mut mrng = DeterministicRng::from_seed(motif_seed, "song_melody_4bar", &[steps as u64]);
 
     // Extract source rhythmic contour across 16 steps so phrasing echoes the source track's pulse.
@@ -1166,7 +1166,7 @@ fn render_chord_weaver(
 ) -> StereoBuffer {
     let sr = sample_rate as f32;
     let rel_scale = scale_mode.relative_intervals(&track.meta.dominant_scale, track.meta.key_root);
-    let wt = build_source_dna_wavetable(harm_src, sample_rate, planner, 1.85);
+    let wt = build_source_dna_wavetable(harm_src, sample_rate, planner, 1.42);
 
     let n_tones = voicing_notes.clamp(3, 4);
     // Universal 4/4 bar grid locked 1:1 with Melody, Bass & Drums!
@@ -1334,9 +1334,9 @@ fn render_chord_weaver(
                 _ => (0.5f32 + 0.11 * spread).min(0.68),
             };
             let w_r = 1.0 - w_l;
-            // Warm Rhodes/felt blend: silky wavetable + warm fundamental body
-            let vl = sample_wavetable(&wt, ph_l[t]) * 0.56 + (TAU * ph_l[t]).sin() * 0.44;
-            let vr = sample_wavetable(&wt, ph_r[t]) * 0.56 + (TAU * ph_r[t]).sin() * 0.44;
+            // Warm Rhodes/analog-poly blend: luminous source-DNA wavetable + warm fundamental body
+            let vl = sample_wavetable(&wt, ph_l[t]) * 0.64 + (TAU * ph_l[t]).sin() * 0.36;
+            let vr = sample_wavetable(&wt, ph_r[t]) * 0.64 + (TAU * ph_r[t]).sin() * 0.36;
             acc_l += vl * w_l + vr * w_r;
             acc_r += vr * w_l + vl * w_r;
         }
@@ -1364,8 +1364,8 @@ fn render_chord_weaver(
         let xr = (acc_r * (1.0 - src_mix * 0.34) + hp_or * src_mix * 0.72 * comp_env) * 1.12;
 
         let lfo = (TAU * (i as f32 / (bar_frames as f32 * 4.0))).sin();
-        let fc = (base_fc * bright_mult * (0.88 + chord_bloom + 0.14 * lfo))
-            .clamp(380.0, 2900.0_f32.min(sr * 0.34));
+        let fc = (base_fc * bright_mult * (0.92 + chord_bloom + 0.14 * lfo))
+            .clamp(420.0, 3800.0_f32.min(sr * 0.36));
         let g = (PI * fc / sr).tan();
         let k = 1.0 / 0.72;
         let a1 = 1.0 / (1.0 + g * (g + k));
@@ -1770,20 +1770,20 @@ fn render_beat_slicer(
 
     // Warm tape tone shapers
     let sn_hp_a = (-TAU * 250.0 / sr).exp();
-    let sn_lp_a = 1.0 - (-TAU * 2900.0_f32.min(sr * 0.38) / sr).exp();
+    let sn_lp_a = 1.0 - (-TAU * 3900.0_f32.min(sr * 0.40) / sr).exp();
     let mut sn_hp_prev = 0.0f32;
     let mut sn_hp_out = 0.0f32;
     let mut sn_lp1 = 0.0f32;
     let mut sn_lp2 = 0.0f32;
 
     let hat_hp_a = (-TAU * 3100.0_f32.min(sr * 0.36) / sr).exp();
-    let hat_lp_a = 1.0 - (-TAU * 6000.0_f32.min(sr * 0.42) / sr).exp();
+    let hat_lp_a = 1.0 - (-TAU * 7800.0_f32.min(sr * 0.44) / sr).exp();
     let mut hat_hp_prev = 0.0f32;
     let mut hat_hp_out = 0.0f32;
     let mut hat_lp = 0.0f32;
 
     let wash_hp_a = (-TAU * 1800.0_f32.min(sr * 0.34) / sr).exp();
-    let wash_lp_a = 1.0 - (-TAU * 5200.0_f32.min(sr * 0.42) / sr).exp();
+    let wash_lp_a = 1.0 - (-TAU * 6400.0_f32.min(sr * 0.43) / sr).exp();
     let mut wash_hp_prev = 0.0f32;
     let mut wash_hp_out = 0.0f32;
     let mut wash_lp = 0.0f32;
@@ -2009,13 +2009,13 @@ fn render_beat_slicer(
             } else {
                 1.0
             };
-            let env = atk * (-kick_age / 0.125).exp() * kick_vel;
-            let pitch_env = (-kick_age / 0.030).exp();
-            let k_hz = root_kick_hz + 62.0 * pitch_env;
+            let env = atk * (-kick_age / 0.105).exp() * kick_vel;
+            let pitch_env = (-kick_age / 0.028).exp();
+            let k_hz = root_kick_hz + 60.0 * pitch_env;
             kick_phase = (kick_phase + k_hz * inv_sr).fract();
             let body =
                 (TAU * kick_phase).sin() * 0.86 + (TAU * kick_phase * 2.0).sin() * 0.14 * pitch_env;
-            kick_out = (body * 1.22).tanh() * env * 0.90;
+            kick_out = (body * 1.18).tanh() * env * 0.78;
         }
 
         // --- Render Warm Brushed Snare / Rim ---
@@ -2045,7 +2045,7 @@ fn render_beat_slicer(
             sn_lp2 += sn_lp_a * (sn_lp1 - sn_lp2);
             let brush = sn_lp2 * brush_env * 0.58;
 
-            snare_out = ((body + brush) * 1.14).tanh() * snare_vel * 0.70;
+            snare_out = ((body + brush) * 1.14).tanh() * snare_vel * 0.80;
         }
 
         // --- Render Warm Melodic Fill Tom ---
@@ -2086,7 +2086,7 @@ fn render_beat_slicer(
             hat_hp_out = hat_hp_a * (hat_hp_out + tex - hat_hp_prev);
             hat_hp_prev = tex;
             hat_lp += hat_lp_a * (hat_hp_out - hat_lp);
-            let h_sig = hat_lp * h_env * 0.28;
+            let h_sig = hat_lp * h_env * 0.40;
             let pa = (hat_pan + 1.0) * 0.25 * PI;
             hat_l = h_sig * pa.cos() * 1.2;
             hat_r = h_sig * pa.sin() * 1.2;
@@ -2105,7 +2105,7 @@ fn render_beat_slicer(
             wash_hp_out = wash_hp_a * (wash_hp_out + white - wash_hp_prev);
             wash_hp_prev = white;
             wash_lp += wash_lp_a * (wash_hp_out - wash_lp);
-            wash_out = wash_lp * w_env * 0.22;
+            wash_out = wash_lp * w_env * 0.28;
         }
 
         left[i] = kick_out + snare_out + tom_l + hat_l + wash_out;
