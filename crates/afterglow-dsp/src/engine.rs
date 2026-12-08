@@ -120,25 +120,30 @@ fn apply_peaking_eq(buf: &mut StereoBuffer, center_hz: f32, q: f32, gain_db: f32
 fn sculpt_voice_pocket(buf: &mut StereoBuffer, role: VoiceRole) {
     match role {
         VoiceRole::Melody => {
-            apply_biquad_butterworth(buf, 200.0, true);
+            apply_biquad_butterworth(buf, 190.0, true);
             // Smooth velvet top-end & gentle 2.6 kHz presence tuck so melody sits inside the mix cleanly!
             apply_biquad_butterworth(buf, 5800.0, false);
-            apply_peaking_eq(buf, 2600.0, 1.05, -2.2);
+            apply_peaking_eq(buf, 2600.0, 1.05, -2.0);
         }
         VoiceRole::Harmony => {
-            apply_biquad_butterworth(buf, 165.0, true);
+            // Warm 130 Hz HPF keeps SATB chords full-bodied and lush without fighting sub-bass!
+            apply_biquad_butterworth(buf, 130.0, true);
+            apply_biquad_butterworth(buf, 6800.0, false);
         }
         VoiceRole::Atmosphere => {
-            apply_biquad_butterworth(buf, 215.0, true);
+            apply_biquad_butterworth(buf, 200.0, true);
+            apply_biquad_butterworth(buf, 6400.0, false);
         }
         VoiceRole::Rhythm => {
-            apply_biquad_butterworth(buf, 48.0, true);
-            // Slight clean low-mid scoop keeps sliced drums crisp instead of boxy/boomy!
-            apply_peaking_eq(buf, 185.0, 1.1, -2.5);
+            apply_biquad_butterworth(buf, 44.0, true);
+            // Silky top rolloff + gentle 3.2 kHz tuck keeps organic drums warm and non-grating!
+            apply_biquad_butterworth(buf, 6600.0, false);
+            apply_peaking_eq(buf, 3200.0, 1.05, -2.0);
+            apply_peaking_eq(buf, 185.0, 1.1, -2.0);
         }
         VoiceRole::Bass => {
             apply_biquad_butterworth(buf, 34.0, true);
-            apply_biquad_butterworth(buf, 540.0, false);
+            apply_biquad_butterworth(buf, 520.0, false);
             // Keep bass cleanly centered so low end never smears stereo phase.
             for i in 0..buf.len() {
                 let m = 0.5 * (buf.left[i] + buf.right[i]);
@@ -292,6 +297,27 @@ fn apply_master_studio_polish(buf: &mut StereoBuffer) {
         let cut_db = -((pres_ratio - 0.58) * 5.2).clamp(0.5, 2.6);
         apply_peaking_eq(buf, 3400.0, 1.0, cut_db);
     }
+
+    // Transparent 1.65:1 studio bus glue compressor (22 ms attack, 130 ms release) so all
+    // ensemble layers (melody, chords, bass, organic groove, atmosphere) gel cohesively!
+    let atk = (-1.0 / (0.022 * sr)).exp();
+    let rel = (-1.0 / (0.130 * sr)).exp();
+    let thresh = 0.36f32;
+    let mut env = 0.0f32;
+    for i in 0..buf.len() {
+        let lvl = buf.left[i].abs().max(buf.right[i].abs());
+        env = if lvl > env {
+            atk * env + (1.0 - atk) * lvl
+        } else {
+            rel * env + (1.0 - rel) * lvl
+        };
+        if env > thresh {
+            let over = env / thresh;
+            let gain = over.powf(-0.39); // Smooth ~1.64:1 glue ratio
+            buf.left[i] *= gain;
+            buf.right[i] *= gain;
+        }
+    }
 }
 
 /// Deterministically execute a multi-voice Genome graph against a SourceBank.
@@ -333,9 +359,12 @@ pub fn render_genome(
 
     let eff_bpm = (primary.meta.bpm * genome.tempo_mult).clamp(50.0, 210.0);
     let beat_samples = ((60.0 / eff_bpm) * sample_rate as f32).max(64.0);
-    let section_frames =
+    let bar_frames =
         ((beat_samples * genome.arrangement.beats_per_chord.clamp(2.0, 8.0)).round() as usize)
             .max(1024);
+    let total_bars = (target_frames / bar_frames).max(1);
+    let bars_per_sec = genome.arrangement.bars_per_macro_section(total_bars);
+    let section_frames = (bar_frames * bars_per_sec).max(1024);
 
     // Step 1: Render every parallel voice deterministically with role frequency carving & perceptual leveling.
     let mut voice_buffers: Vec<StereoBuffer> = Vec::with_capacity(genome.voices.len());
@@ -379,14 +408,14 @@ pub fn render_genome(
         // Carve clean frequency pockets so bass, chords, melody, and atmosphere never clash into mud!
         sculpt_voice_pocket(&mut vbuf, role);
 
-        // Perceptual loudness leveling matched to studio role targets (nestles melody warmly inside the song!).
+        // Perceptual loudness leveling matched to full-band studio role targets!
         let p_level = perceptual_voice_level(&vbuf);
         if p_level > 1e-5 {
             let role_target = match role {
-                VoiceRole::Melody => 0.145,
-                VoiceRole::Harmony => 0.190,
-                VoiceRole::Bass => 0.165,
-                VoiceRole::Rhythm => 0.160,
+                VoiceRole::Melody => 0.155,
+                VoiceRole::Harmony => 0.215,
+                VoiceRole::Bass => 0.175,
+                VoiceRole::Rhythm => 0.165,
                 VoiceRole::Atmosphere => 0.155,
             };
             let gain = (role_target / p_level).clamp(0.15, 4.5);
@@ -423,10 +452,11 @@ pub fn render_genome(
         })
         .collect();
 
-    // Step 3: Mix voices with coordinated PhraseForm section evolution, sidechain ducking & gentle panning.
+    // Step 3: Mix voices with coordinated PhraseForm song-arc entrances, sidechain ducking & panning.
     let mut master = StereoBuffer::silence(sample_rate, target_frames);
     let voice_headroom = 1.0 / (genome.voices.len() as f32).sqrt();
-    let sec_smooth_a = (-1.0 / (0.085 * sr_f)).exp();
+    // Smooth 260 ms musical section-transition swell so bass/groove/chorus entrances feel organic!
+    let sec_smooth_a = (-1.0 / (0.26 * sr_f)).exp();
 
     for (v_idx, voice) in genome.voices.iter().enumerate() {
         let vb = &voice_buffers[v_idx];

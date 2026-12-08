@@ -31,22 +31,23 @@ const CHORD_PROGRESSIONS: &[&[i8]] = &[
 ];
 
 const PHRASE_FORMS: &[PhraseForm] = &[
+    PhraseForm::BuildReturn,
+    PhraseForm::BuildReturn,
     PhraseForm::ThemeReturn,
     PhraseForm::ThemeReturn,
     PhraseForm::CallResponse,
-    PhraseForm::BuildReturn,
     PhraseForm::ThemeVar,
 ];
 
 pub fn random_arrangement(rng: &mut DeterministicRng) -> Arrangement {
     let prog = *rng.choose(CHORD_PROGRESSIONS).unwrap_or(&CHORD_PROGRESSIONS[0]);
-    let beats_per_chord = *rng.choose(&[4.0f32, 4.0, 4.0, 8.0]).unwrap_or(&4.0);
-    let form = *rng.choose(PHRASE_FORMS).unwrap_or(&PhraseForm::ThemeReturn);
+    let beats_per_chord = *rng.choose(&[4.0f32, 4.0, 4.0, 4.0, 8.0]).unwrap_or(&4.0);
+    let form = *rng.choose(PHRASE_FORMS).unwrap_or(&PhraseForm::BuildReturn);
     Arrangement {
         chord_progression: prog.to_vec(),
         beats_per_chord,
         form,
-        evolution_depth: rng.range_f32(0.45, 0.85),
+        evolution_depth: rng.range_f32(0.55, 0.88),
         chords_locked: false,
         form_locked: false,
     }
@@ -66,8 +67,8 @@ pub fn random_genome(
 ) -> Genome {
     let n_src = num_sources.max(1);
 
-    // 40% chance to spawn from a declarative MacroPlugin template + tasteful variation.
-    if !plugins.is_empty() && rng.chance(0.40) {
+    // 52% chance to spawn from a declarative MacroPlugin full-song template + tasteful variation.
+    if !plugins.is_empty() && rng.chance(0.52) {
         let total_w: f32 = plugins.iter().map(|p| p.spawn_weight.max(0.05)).sum();
         let mut pick = rng.f32() * total_w;
         let mut chosen = &plugins[0];
@@ -127,19 +128,20 @@ pub fn random_genome(
     let scale_mode = *rng.choose(SCALE_MODES).unwrap_or(&ScaleMode::SourceDetected);
     let arrangement = random_arrangement(rng);
 
-    // Build a balanced 3-to-4 voice studio ensemble (Melody + Harmony + Bass/Rhythm + optional Atmosphere).
-    // Never duplicate MelodicMotif in the same genome so voices harmonize cleanly instead of clashing.
-    let num_voices = rng.range_usize(3, 5);
+    // Build a full, cohesive 4-to-5 voice studio ensemble:
+    // Slot 0 = Melody, Slot 1 = Harmony (voice-led chords), Slot 2 = Bass,
+    // Slot 3 = Cohesive Organic Groove, Slot 4 = Harmonic Source-DNA Atmosphere!
+    let num_voices = rng.range_usize(4, 6);
     let mut voices: Vec<VoiceSpec> = Vec::with_capacity(num_voices);
     for v_idx in 0..num_voices {
         let allow_mel = !voices
             .iter()
             .any(|v| matches!(v.generator, GeneratorNode::MelodicMotif { .. }));
         let mut v = random_voice(v_idx, n_src, allow_mel, taste, rng);
-        if v_idx == 1 && rng.chance(0.22) {
+        if v_idx == 1 && rng.chance(0.24) {
             // Subtle breathing sidechain from rhythm/bass when present
-            v.sidechain_from = Some(2.min(num_voices - 1));
-            v.sidechain_depth = rng.range_f32(0.14, 0.36);
+            v.sidechain_from = Some(3.min(num_voices - 1));
+            v.sidechain_depth = rng.range_f32(0.12, 0.30);
         }
         voices.push(v);
     }
@@ -216,20 +218,15 @@ fn random_voice(
     let generator = random_generator(v_idx, num_sources, allow_melodic_motif, taste, rng);
     let role = VoiceRole::infer_from_generator(&generator);
     let stem = match generator {
-        GeneratorNode::BeatSlicer { .. } => *rng
-            .choose(&[StemKind::Percussive, StemKind::Full])
-            .unwrap_or(&StemKind::Percussive),
+        GeneratorNode::BeatSlicer { .. } => StemKind::Percussive,
         GeneratorNode::ModalResonator { .. }
         | GeneratorNode::MelodicMotif { .. }
         | GeneratorNode::ChordWeaver { .. }
         | GeneratorNode::SpectralStretch { .. }
-        | GeneratorNode::GranularCloud { .. } => *rng
-            .choose(&[StemKind::Harmonic, StemKind::Harmonic, StemKind::Full])
-            .unwrap_or(&StemKind::Harmonic),
+        | GeneratorNode::GranularCloud { .. }
+        | GeneratorNode::DirectVarispeed { .. } => StemKind::Harmonic,
         GeneratorNode::BassGroove { .. } | GeneratorNode::SubHarmonicPulse { .. } => StemKind::Full,
-        _ => *rng
-            .choose(&[StemKind::Harmonic, StemKind::Full])
-            .unwrap_or(&StemKind::Harmonic),
+        GeneratorNode::SpectralVocoder { .. } => StemKind::Harmonic,
     };
 
     // Keep bass clean (0-1 gentle effect); melodic/harmony/atmosphere get 1-2 lush effects (never stacked SVFs!).
@@ -320,36 +317,47 @@ fn random_generator(
         "chord_weaver",
         "bass_groove",
     ];
-    // Strongly favor melodic, lush chord, source-DNA granular/varispeed, and clean bass voices!
-    let mut weights = [0.65f32, 0.85, 1.15, 0.90, 0.90, 0.55, 0.40, 1.85, 2.05, 1.55];
+    // Role-structured full-song ensemble weights: guarantees lush melody + voice-led chords +
+    // walking bass + melody-locked organic groove + silky source-DNA atmosphere!
+    let mut weights = [0.55f32, 0.90, 0.95, 1.05, 0.85, 0.35, 0.30, 1.85, 2.35, 1.65];
     match v_idx {
         0 => {
-            // Slot 0: Primary Melodic Hook / Singing Theme
-            weights[7] *= 2.2; // MelodicMotif
-            weights[4] *= 1.3; // ModalResonator
-            weights[8] *= 1.3; // ChordWeaver
-            weights[1] *= 0.5;
+            // Slot 0: Primary Singing Melodic Theme
+            weights[7] *= 3.8; // MelodicMotif
+            weights[4] *= 0.9; // ModalResonator
+            weights[8] *= 0.8; // ChordWeaver
+            weights[1] *= 0.15;
+            weights[9] *= 0.15;
         }
         1 => {
-            // Slot 1: Warm Harmonic Bed / Chords / Source-DNA Cloud
-            weights[8] *= 2.8; // ChordWeaver
-            weights[2] *= 1.6; // GranularCloud
-            weights[3] *= 1.4; // SpectralStretch
-            weights[0] *= 1.2; // DirectVarispeed (keeps unmistakable source DNA!)
+            // Slot 1: Lush Parsimonious Voice-Led Harmony / Chord Bed (eliminates hollowness!)
+            weights[8] *= 4.8; // ChordWeaver
+            weights[4] *= 1.5; // ModalResonator
+            weights[3] *= 0.7; // SpectralStretch
+            weights[1] *= 0.10;
+            weights[9] *= 0.10;
         }
         2 => {
-            // Slot 2: Clean Melodic Bass / Organic Groove Anchor
-            weights[9] *= 2.3; // BassGroove
-            weights[1] *= 1.5; // BeatSlicer
+            // Slot 2: Clean Warm Melodic Bass Foundation
+            weights[9] *= 4.2; // BassGroove
             weights[6] *= 0.8; // SubHarmonicPulse
+            weights[8] *= 0.25;
+            weights[1] *= 0.25;
+        }
+        3 => {
+            // Slot 3: Cohesive Melody-Locked Organic Groove
+            weights[1] *= 4.6; // Organic Groove (BeatSlicer)
+            weights[3] *= 0.7; // SpectralStretch
+            weights[2] *= 0.6; // GranularCloud
         }
         _ => {
-            // Slot 3+: Organic percussion, warm chords, or ethereal source-DNA halo
-            weights[1] *= 1.3;
-            weights[2] *= 1.6;
-            weights[3] *= 1.5;
-            weights[0] *= 1.3;
-            weights[8] *= 1.4;
+            // Slot 4+: Silky Source-DNA Atmospheric Horizon gluing back to the input track!
+            weights[3] *= 2.8; // SpectralStretch
+            weights[0] *= 2.2; // DirectVarispeed (de-transiented harmonic DNA)
+            weights[2] *= 1.9; // GranularCloud
+            weights[8] *= 0.9; // Secondary ChordWeaver pad
+            weights[1] *= 0.2;
+            weights[9] *= 0.2;
         }
     }
     for (i, name) in base_names.iter().enumerate() {
@@ -761,20 +769,47 @@ pub fn mutate_genome(
                 }
             }
         } else {
-            // Add or prune an unlocked voice (staying within 2..=4 voices, never touching locked voices!)
-            if g.voices.len() < 4 && rng.chance(0.60) {
+            // Add or prune an unlocked voice (keeping full 4..=5 voice ensemble richness!)
+            if g.voices.len() < 5 && rng.chance(0.68) {
                 let allow_mel = !g
                     .voices
                     .iter()
                     .any(|v| matches!(v.generator, GeneratorNode::MelodicMotif { .. }));
-                let nv = random_voice(g.voices.len(), num_sources, allow_mel, taste, rng);
+                // Pick a missing ensemble role slot when adding a new voice so the band fills out!
+                let has_harm = g
+                    .voices
+                    .iter()
+                    .any(|v| v.effective_role() == VoiceRole::Harmony);
+                let has_bass = g
+                    .voices
+                    .iter()
+                    .any(|v| v.effective_role() == VoiceRole::Bass);
+                let has_rhythm = g
+                    .voices
+                    .iter()
+                    .any(|v| v.effective_role() == VoiceRole::Rhythm);
+                let slot_hint = if !has_harm {
+                    1
+                } else if !has_bass {
+                    2
+                } else if !has_rhythm {
+                    3
+                } else {
+                    4
+                };
+                let nv = random_voice(slot_hint, num_sources, allow_mel, taste, rng);
                 g.voices.push(nv);
-            } else if g.voices.len() > 2 {
+            } else if g.voices.len() > 4 {
                 let removable: Vec<usize> = g
                     .voices
                     .iter()
                     .enumerate()
-                    .filter(|(_, v)| !v.locked && !v.generator_locked)
+                    .filter(|(_, v)| {
+                        !v.locked
+                            && !v.generator_locked
+                            && v.effective_role() != VoiceRole::Melody
+                            && v.effective_role() != VoiceRole::Harmony
+                    })
                     .map(|(i, _)| i)
                     .collect();
                 if let Some(&vi) = rng.choose(&removable) {
@@ -866,10 +901,17 @@ fn jitter_voice(v: &mut VoiceSpec, num_sources: usize, s: f32, rng: &mut Determi
     }
 
     if !v.generator_locked {
-        if rng.chance(0.16) {
-            v.stem = *rng
-                .choose(&[StemKind::Full, StemKind::Harmonic, StemKind::Percussive])
-                .unwrap_or(&v.stem);
+        // Keep melodic/harmonic/atmosphere stems cleanly on Harmonic (preventing raw HPSS percussive pops!)
+        if rng.chance(0.12) {
+            v.stem = match v.effective_role() {
+                VoiceRole::Rhythm => *rng
+                    .choose(&[StemKind::Percussive, StemKind::Full])
+                    .unwrap_or(&StemKind::Percussive),
+                VoiceRole::Bass => StemKind::Full,
+                VoiceRole::Melody | VoiceRole::Harmony | VoiceRole::Atmosphere => {
+                    StemKind::Harmonic
+                }
+            };
         }
         if num_sources > 1 && rng.chance(0.25) {
             v.source_id = rng.range_usize(0, num_sources);
@@ -1190,15 +1232,27 @@ pub fn crossover_genomes(
         child.arrangement.form = parent_b.arrangement.form;
     }
 
-    let target_len = child.voices.len().max(2).min(4);
+    let target_len = child.voices.len().max(4).min(5);
     for i in 0..target_len {
         if let Some(v_a) = child.voices.get(i) {
             if v_a.locked || v_a.generator_locked {
                 continue;
             }
         }
-        if rng.chance(0.5) && !parent_b.voices.is_empty() {
-            let pick_b = &parent_b.voices[rng.range_usize(0, parent_b.voices.len())];
+        if rng.chance(0.48) && !parent_b.voices.is_empty() {
+            // Role-matched recombination: cross Melody with Melody, Harmony with Harmony,
+            // Bass with Bass, Rhythm with Rhythm so full-band balance stays intact!
+            let desired_role = child.voices.get(i).map(|v| v.effective_role());
+            let role_matches: Vec<&VoiceSpec> = parent_b
+                .voices
+                .iter()
+                .filter(|vb| desired_role.map(|r| vb.effective_role() == r).unwrap_or(true))
+                .collect();
+            let pick_b = if !role_matches.is_empty() {
+                *rng.choose(&role_matches).unwrap()
+            } else {
+                &parent_b.voices[rng.range_usize(0, parent_b.voices.len())]
+            };
             // Avoid duplicating MelodicMotif across crossover children
             let already_has_mel = child.voices.iter().enumerate().any(|(idx, v)| {
                 idx != i && matches!(v.generator, GeneratorNode::MelodicMotif { .. })

@@ -1,0 +1,177 @@
+name = "full_horizon_anthem"
+description = "Full 5-voice cohesive evolving song: polyphonic warm keys lead, parsimonious voice-led chord pad, walking melodic bass, melody-locked organic groove, and harmonic source-DNA atmosphere in build-and-return form"
+spawn_weight = 2.6
+tags = ["full-song", "melodic", "lush", "warm", "evolving", "cohesive"]
+preferred_scale = "dorian"
+tempo_mult_choices = [0.875, 1.0, 1.125]
+
+[arrangement]
+chord_progression = [0, 5, 2, 6]
+beats_per_chord = 4.0
+form = "build_return"
+evolution_depth = 0.78
+
+[[voices]]
+name = "rhodes_theme"
+role = "melody"
+source_id = 0
+stem = "harmonic"
+gain_db = -1.2
+pan = 0.05
+macro_curve = "steady"
+
+[voices.generator]
+type = "melodic_motif"
+steps = 16
+density = 0.54
+octave = 0
+motif_seed = 4242
+source_timbre_blend = 0.48
+note_decay_secs = 0.44
+tone_hz = 1680.0
+glide_ms = 4.5
+
+[[voices.chain]]
+type = "tempo_delay"
+delay_beats_l = 0.5
+delay_beats_r = 0.75
+feedback = 0.34
+damping_hz = 3800.0
+ping_pong = true
+mix = 0.24
+
+[[voices.chain]]
+type = "fdn_reverb"
+room_size = 1.25
+decay = 0.58
+damping_hz = 4600.0
+shimmer_mix = 0.08
+modulation = 0.35
+mix = 0.24
+
+[[voices]]
+name = "voice_led_chords"
+role = "harmony"
+source_id = 0
+stem = "harmonic"
+gain_db = 0.8
+pan = -0.10
+macro_curve = "steady"
+
+[voices.generator]
+type = "chord_weaver"
+voicing_notes = 4
+octave = 0
+source_blend = 0.44
+warmth_hz = 1750.0
+detune_cents = 6.0
+swell_ms = 120.0
+pulse_depth = 0.14
+
+[[voices.chain]]
+type = "chorus_phaser"
+rate_hz = 0.38
+depth_ms = 2.8
+feedback = 0.12
+mix = 0.30
+
+[[voices.chain]]
+type = "tape_warmth"
+drive = 1.18
+wow_hz = 0.35
+wow_depth_ms = 0.45
+flutter_hz = 5.8
+flutter_depth_ms = 0.08
+hf_rolloff_hz = 9500.0
+asymmetry = 0.03
+
+[[voices]]
+name = "walking_bass"
+role = "bass"
+source_id = 0
+stem = "full"
+gain_db = -0.8
+pan = 0.0
+macro_curve = "steady"
+
+[voices.generator]
+type = "bass_groove"
+octave = 2
+pattern_seed = 8484
+cutoff_hz = 270.0
+decay_secs = 0.32
+melodic_walk = 0.44
+warmth = 1.25
+
+[[voices]]
+name = "organic_groove"
+role = "rhythm"
+source_id = 0
+stem = "percussive"
+gain_db = -1.4
+pan = 0.0
+macro_curve = "steady"
+
+[voices.generator]
+type = "beat_slicer"
+steps = 16
+subdivision_beats = 0.25
+euclidean_pulses = 8
+pattern_seed = 2468
+reverse_chance = 0.08
+pitch_jitter_semitones = 0.0
+slice_fade_ms = 14.0
+stutter_chance = 0.10
+
+[[voices.chain]]
+type = "tape_warmth"
+drive = 1.16
+wow_hz = 0.28
+wow_depth_ms = 0.22
+flutter_hz = 5.0
+flutter_depth_ms = 0.05
+hf_rolloff_hz = 7400.0
+asymmetry = 0.02
+
+[[voices]]
+name = "source_dna_horizon"
+role = "atmosphere"
+source_id = 0
+stem = "harmonic"
+gain_db = -2.8
+pan = 0.14
+macro_curve = "steady"
+
+[voices.generator]
+type = "spectral_stretch"
+stretch = 3.8
+phase_randomness = 0.78
+shimmer_octave_mix = 0.16
+bin_smear = 2
+offset_ratio = 0.22
+
+[[voices.chain]]
+type = "fdn_reverb"
+room_size = 1.45
+decay = 0.64
+damping_hz = 4400.0
+shimmer_mix = 0.12
+modulation = 0.42
+mix = 0.34
+
+[[master_chain]]
+type = "tape_warmth"
+drive = 1.16
+wow_hz = 0.30
+wow_depth_ms = 0.38
+flutter_hz = 5.6
+flutter_depth_ms = 0.08
+hf_rolloff_hz = 12800.0
+asymmetry = 0.03
+
+[[master_chain]]
+type = "stereo_sculpt"
+width = 1.18
+pan = 0.0
+haas_ms = 0.0
+mono_bass_hz = 140.0

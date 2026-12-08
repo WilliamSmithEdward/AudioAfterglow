@@ -1,6 +1,6 @@
 name = "crystalline_modal_harp"
 description = "Percussive DNA exciting a scale-locked modal resonator harp over a slow harmonic shimmer bed"
-spawn_weight = 1.25
+spawn_weight = 0.55
 tags = ["crystalline", "modal", "melodic", "ethereal"]
 preferred_scale = "source_detected"
 tempo_mult_choices = [0.75, 1.0, 1.25]
@@ -9,7 +9,7 @@ tempo_mult_choices = [0.75, 1.0, 1.25]
 name = "modal_harp"
 locked = false
 source_id = 0
-stem = "percussive"
+stem = "harmonic"
 gain_db = 0.0
 pan = 0.08
 sidechain_depth = 0.0
@@ -23,7 +23,7 @@ decay_secs = 0.95
 brightness = 0.72
 strike_drive = 1.9
 detune_cents = 7.5
-dry_exciter_mix = 0.12
+dry_exciter_mix = 0.0
 
 [[voices.chain]]
 type = "tempo_delay"

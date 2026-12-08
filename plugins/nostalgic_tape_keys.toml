@@ -101,7 +101,7 @@ name = "airy_dna_halo"
 role = "atmosphere"
 source_id = 0
 stem = "harmonic"
-gain_db = -4.0
+gain_db = -3.2
 pan = 0.22
 macro_curve = "steady"
 
@@ -112,6 +112,26 @@ phase_randomness = 0.78
 shimmer_octave_mix = 0.20
 bin_smear = 2
 offset_ratio = 0.25
+
+[[voices]]
+name = "velvet_pocket"
+role = "rhythm"
+source_id = 0
+stem = "percussive"
+gain_db = -2.2
+pan = 0.0
+macro_curve = "steady"
+
+[voices.generator]
+type = "beat_slicer"
+steps = 16
+subdivision_beats = 0.25
+euclidean_pulses = 7
+pattern_seed = 4444
+reverse_chance = 0.06
+pitch_jitter_semitones = 0.0
+slice_fade_ms = 16.0
+stutter_chance = 0.08
 
 [[master_chain]]
 type = "stereo_sculpt"

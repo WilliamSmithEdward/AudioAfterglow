@@ -449,6 +449,10 @@ fn reduce_and_score(
     let mut chroma_acc = [0.0f64; 12];
     let mut screech_vals = Vec::with_capacity(frames.len());
     let mut onset_env = Vec::with_capacity(frames.len());
+    let mut hf_vals = Vec::with_capacity(frames.len());
+    let mut hf_jumps = Vec::with_capacity(frames.len());
+    let mut prev_hf = 0.0f32;
+    let mut q_total_e = [0.0f64; 4];
 
     let mut half1_bands = [0.0f64; 5];
     let mut half2_bands = [0.0f64; 5];
@@ -497,6 +501,12 @@ fn reduce_and_score(
         q_bands[q_idx][2] += st.band_mid as f64;
         q_bands[q_idx][3] += st.band_presence as f64;
         q_bands[q_idx][4] += st.band_air as f64;
+        q_total_e[q_idx] += st.sum_energy as f64;
+
+        let hf_e = st.band_presence + st.band_air;
+        hf_vals.push(hf_e);
+        hf_jumps.push((hf_e - prev_hf).max(0.0));
+        prev_hf = hf_e;
 
         total_e_acc += st.sum_energy as f64;
         fatigue_e_acc += st.fatigue_energy as f64;
@@ -563,7 +573,8 @@ fn reduce_and_score(
     }
     let chroma_consonance = cons_acc.clamp(0.0, 1.0);
 
-    // === Melodic Motion: pitched contour & chord movement over time ===
+    // === Melodic Motion: pitched contour & polyphonic chord movement over time ===
+    // Uses top-3 chroma mass per slice (rewarding lush full-band chords + melody + bass instead of thin solos!)
     let mut norm_slices = [[0.0f32; 12]; MEL_SLICES];
     let mut slice_focus_acc = 0.0f32;
     let mut distinct_dom_mask = 0u16;
@@ -571,6 +582,7 @@ fn reduce_and_score(
         let ss: f64 = slice_chroma[s].iter().sum::<f64>().max(1e-9);
         let mut max_p = 0.0f32;
         let mut dom_pc = 0usize;
+        let mut top3 = [0.0f32; 3];
         for c in 0..12 {
             let p = (slice_chroma[s][c] / ss) as f32;
             norm_slices[s][c] = p;
@@ -578,10 +590,21 @@ fn reduce_and_score(
                 max_p = p;
                 dom_pc = c;
             }
+            if p > top3[0] {
+                top3[2] = top3[1];
+                top3[1] = top3[0];
+                top3[0] = p;
+            } else if p > top3[1] {
+                top3[2] = top3[1];
+                top3[1] = p;
+            } else if p > top3[2] {
+                top3[2] = p;
+            }
         }
         distinct_dom_mask |= 1u16 << dom_pc;
-        // Flat noise has max_p ~ 0.083; clean chord/melody note has max_p ~ 0.16..0.42
-        let focus = ((max_p - 0.095) / 0.20).clamp(0.0, 1.0);
+        // Flat noise has top3 ~ 0.25; lush voice-led chords + singing melody have top3 ~ 0.48..0.78!
+        let top3_mass = top3[0] + top3[1] + top3[2];
+        let focus = ((top3_mass - 0.30) / 0.30).clamp(0.0, 1.0);
         slice_focus_acc += focus;
     }
     let mut step_dist_acc = 0.0f32;
@@ -592,10 +615,10 @@ fn reduce_and_score(
     let avg_slice_focus = slice_focus_acc / MEL_SLICES as f32;
     let distinct_pitch_centers = distinct_dom_mask.count_ones() as f32;
     let pitch_variety = ((distinct_pitch_centers - 1.0) / 4.0).clamp(0.0, 1.0);
-    // Sweet spot for melodic/chord motion: smooth harmonic movement (0.06..0.34) with clear tonal peaks!
-    let move_bell = (-((avg_step_move - 0.14) / 0.18).powi(2)).exp();
-    let melodic_motion = ((0.50 * move_bell + 0.28 * pitch_variety + 0.22 * avg_slice_focus)
-        * (0.34 + 0.66 * harmonic_ratio.sqrt())
+    // Sweet spot for full-ensemble melodic + chord movement (0.05..0.34) with lush tonal harmony!
+    let move_bell = (-((avg_step_move - 0.12) / 0.20).powi(2)).exp();
+    let melodic_motion = ((0.48 * move_bell + 0.26 * pitch_variety + 0.26 * avg_slice_focus)
+        * (0.36 + 0.64 * harmonic_ratio.sqrt())
         * (1.0 - spectral_flatness * 0.65))
         .clamp(0.0, 1.0);
 
@@ -790,20 +813,55 @@ fn reduce_and_score(
     let dynamics_score = (-((crest_db - 10.5) / 5.0).powi(2)).exp() * 0.62
         + (dynamic_spread_db / 8.5).min(1.0) * 0.38;
 
-    // 4. Stereo elegance & anti-screech smoothness (strongly favors silky non-nasal tone!)
+    // 4. Ensemble fullness, chorus lift & anti-pop transient smoothness!
+    // Rewards full-band spectral richness (warm bass foundation + lush chord midrange + singing clarity +
+    // genuine Q0 -> Q2 arrangement swell) while penalizing sharp popping/grating HF transient spikes.
+    let low_foundation = ((band_energies[0] + band_energies[1]) / 0.16).clamp(0.0, 1.0);
+    let harmonic_body = (band_energies[2] / 0.28).clamp(0.0, 1.0);
+    let singing_clarity = ((band_energies[3] + band_energies[4]) / 0.07).clamp(0.0, 1.0);
+    let q0_e = q_total_e[0].max(1e-9);
+    let q2_e = q_total_e[2].max(1e-9);
+    let q3_e = q_total_e[3].max(1e-9);
+    let chorus_energy_ratio = (q2_e / q0_e) as f32;
+    // Sweet spot: Chorus (Q2) swells ~1.10..1.75x fuller than Intro (Q0), and Return (Q3) stays rich!
+    let swell_score = (-((chorus_energy_ratio - 1.32) / 0.55).powi(2)).exp();
+    let rich_return = ((q3_e / q0_e) as f32).clamp(0.85, 1.35);
+    let return_richness = ((rich_return - 0.85) / 0.45).clamp(0.0, 1.0);
+    let fullness_score = (0.30 * low_foundation
+        + 0.30 * harmonic_body
+        + 0.14 * singing_clarity
+        + 0.16 * swell_score
+        + 0.10 * return_richness)
+        .clamp(0.0, 1.0);
+
+    // Anti-pop / anti-grating transient detector: sharp isolated high-frequency impulse spikes
+    let hf_pop_penalty = if hf_vals.len() >= 16 {
+        hf_vals.sort_by(|a, b| a.total_cmp(b));
+        hf_jumps.sort_by(|a, b| a.total_cmp(b));
+        let med_hf = hf_vals[hf_vals.len() / 2].max(1e-6);
+        let p95_jump = hf_jumps[hf_jumps.len() * 95 / 100];
+        let spike_ratio = p95_jump / (med_hf * 2.5 + 1e-4);
+        ((spike_ratio - 1.4).max(0.0) * 0.16).min(0.45)
+    } else {
+        0.0
+    };
+
+    // 5. Stereo elegance & anti-screech / anti-pop smoothness
     let stereo_score = (-((stereo_width - 0.36) / 0.26).powi(2)).exp() * 0.6
         + (-((stereo_corr - 0.62) / 0.40).powi(2)).exp() * 0.4;
-    let smoothness = (1.0 - ((p90_screech_db - 9.0).max(0.0) / 11.5)).clamp(0.0, 1.0);
+    let smoothness =
+        (1.0 - ((p90_screech_db - 9.0).max(0.0) / 11.5) - hf_pop_penalty).clamp(0.0, 1.0);
 
-    let musicality_score = (0.22 * balance_score
-        + 0.17 * harmonic_score
-        + 0.16 * melodic_motion
-        + 0.13 * phrase_return
+    let musicality_score = (0.20 * balance_score
+        + 0.16 * harmonic_score
+        + 0.14 * melodic_motion
+        + 0.12 * phrase_return
+        + 0.11 * fullness_score
         + 0.08 * rhythm_or_ambient
         + 0.05 * dynamics_score
-        + 0.04 * stereo_score
-        + 0.07 * smoothness
-        + 0.08 * dna_sweet_spot)
+        + 0.03 * stereo_score
+        + 0.05 * smoothness
+        + 0.06 * dna_sweet_spot)
         .clamp(0.0, 1.0);
 
     let novelty_gate = if overall_div < 0.14 {

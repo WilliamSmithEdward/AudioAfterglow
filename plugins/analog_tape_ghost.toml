@@ -1,6 +1,6 @@
 name = "analog_tape_ghost"
 description = "Warm varispeed harmonic drift paired with an iterative tape-degraded granular cloud and FDN space"
-spawn_weight = 1.2
+spawn_weight = 0.55
 tags = ["warm", "tape", "ambient", "nostalgic"]
 preferred_scale = "source_detected"
 tempo_mult_choices = [0.5, 0.75, 0.875]

@@ -53,53 +53,55 @@ pub enum PhraseForm {
 }
 
 impl PhraseForm {
-    /// Coordinated per-section amplitude multiplier for a given role across a 4-section phrase cycle.
-    /// `section` is 0..4 (`A`, `A'`, `B`, `A`), `evolution_depth` is in 0.0..1.0.
+    /// Coordinated per-section amplitude multiplier for a given role across a 4-section song arc:
+    /// `0 = Intro/Hook (A)`, `1 = Groove & Bass Entry (A')`, `2 = Full-Ensemble Chorus/Climax (B)`,
+    /// `3 = Rich Thematic Return (A'')`. Keeps every section warm and musical while creating real
+    /// multi-instrument song staging (instruments entering, blooming into a lush chorus, returning home).
     pub fn section_role_gain(&self, role: VoiceRole, section: usize, evolution_depth: f32) -> f32 {
         let s = section % 4;
         let base = match (*self, role) {
-            (PhraseForm::ThemeReturn, VoiceRole::Melody) => [0.95, 1.00, 0.80, 1.02][s],
-            (PhraseForm::ThemeReturn, VoiceRole::Harmony) => [0.82, 0.92, 1.05, 0.95][s],
-            (PhraseForm::ThemeReturn, VoiceRole::Bass) => [0.92, 1.00, 0.88, 1.00][s],
-            (PhraseForm::ThemeReturn, VoiceRole::Rhythm) => [0.88, 1.00, 0.65, 1.02][s],
-            (PhraseForm::ThemeReturn, VoiceRole::Atmosphere) => [0.75, 0.85, 1.05, 0.85][s],
+            (PhraseForm::ThemeReturn, VoiceRole::Melody) => [0.94, 1.00, 1.06, 1.02][s],
+            (PhraseForm::ThemeReturn, VoiceRole::Harmony) => [0.76, 0.94, 1.14, 1.02][s],
+            (PhraseForm::ThemeReturn, VoiceRole::Bass) => [0.68, 0.98, 1.04, 1.00][s],
+            (PhraseForm::ThemeReturn, VoiceRole::Rhythm) => [0.52, 0.96, 1.06, 0.98][s],
+            (PhraseForm::ThemeReturn, VoiceRole::Atmosphere) => [0.88, 0.86, 1.06, 0.92][s],
 
-            (PhraseForm::CallResponse, VoiceRole::Melody) => [1.00, 0.78, 1.02, 0.92][s],
-            (PhraseForm::CallResponse, VoiceRole::Harmony) => [0.85, 1.02, 0.90, 1.00][s],
-            (PhraseForm::CallResponse, VoiceRole::Bass) => [0.95, 0.90, 1.00, 0.96][s],
-            (PhraseForm::CallResponse, VoiceRole::Rhythm) => [0.95, 0.78, 1.00, 0.95][s],
-            (PhraseForm::CallResponse, VoiceRole::Atmosphere) => [0.78, 1.02, 0.82, 0.92][s],
+            (PhraseForm::CallResponse, VoiceRole::Melody) => [1.00, 0.86, 1.06, 0.98][s],
+            (PhraseForm::CallResponse, VoiceRole::Harmony) => [0.78, 1.06, 1.12, 1.00][s],
+            (PhraseForm::CallResponse, VoiceRole::Bass) => [0.76, 0.96, 1.04, 0.98][s],
+            (PhraseForm::CallResponse, VoiceRole::Rhythm) => [0.64, 0.92, 1.06, 0.96][s],
+            (PhraseForm::CallResponse, VoiceRole::Atmosphere) => [0.82, 1.04, 0.96, 0.94][s],
 
-            (PhraseForm::BuildReturn, VoiceRole::Melody) => [0.75, 0.95, 1.05, 0.92][s],
-            (PhraseForm::BuildReturn, VoiceRole::Harmony) => [0.85, 0.95, 1.05, 0.90][s],
-            (PhraseForm::BuildReturn, VoiceRole::Bass) => [0.70, 0.95, 1.02, 0.92][s],
-            (PhraseForm::BuildReturn, VoiceRole::Rhythm) => [0.62, 0.92, 1.05, 0.86][s],
-            (PhraseForm::BuildReturn, VoiceRole::Atmosphere) => [0.95, 0.85, 1.00, 0.92][s],
+            (PhraseForm::BuildReturn, VoiceRole::Melody) => [0.88, 0.98, 1.08, 1.00][s],
+            (PhraseForm::BuildReturn, VoiceRole::Harmony) => [0.68, 0.94, 1.16, 1.02][s],
+            (PhraseForm::BuildReturn, VoiceRole::Bass) => [0.42, 0.98, 1.06, 0.98][s],
+            (PhraseForm::BuildReturn, VoiceRole::Rhythm) => [0.28, 0.95, 1.08, 0.94][s],
+            (PhraseForm::BuildReturn, VoiceRole::Atmosphere) => [0.96, 0.88, 1.06, 0.92][s],
 
-            (PhraseForm::ThemeVar, VoiceRole::Melody) => [0.92, 0.98, 1.04, 0.96][s],
-            (PhraseForm::ThemeVar, VoiceRole::Harmony) => [0.84, 0.94, 1.02, 0.92][s],
-            (PhraseForm::ThemeVar, VoiceRole::Bass) => [0.90, 0.96, 1.00, 0.95][s],
-            (PhraseForm::ThemeVar, VoiceRole::Rhythm) => [0.82, 0.96, 1.02, 0.94][s],
-            (PhraseForm::ThemeVar, VoiceRole::Atmosphere) => [0.80, 0.88, 1.00, 0.84][s],
+            (PhraseForm::ThemeVar, VoiceRole::Melody) => [0.92, 0.98, 1.08, 1.00][s],
+            (PhraseForm::ThemeVar, VoiceRole::Harmony) => [0.78, 0.96, 1.12, 1.00][s],
+            (PhraseForm::ThemeVar, VoiceRole::Bass) => [0.74, 0.98, 1.04, 0.98][s],
+            (PhraseForm::ThemeVar, VoiceRole::Rhythm) => [0.58, 0.96, 1.06, 0.96][s],
+            (PhraseForm::ThemeVar, VoiceRole::Atmosphere) => [0.86, 0.90, 1.04, 0.90][s],
         };
         let d = evolution_depth.clamp(0.0, 1.0);
         1.0 + (base - 1.0) * d
     }
 
-    /// Filter-openness / harmonic-lift multiplier across the 4-section phrase cycle.
+    /// Filter-openness / harmonic-lift multiplier across the 4-section song arc.
     pub fn section_brightness(&self, section: usize, evolution_depth: f32) -> f32 {
         let s = section % 4;
         let base = match *self {
-            PhraseForm::ThemeReturn => [0.90, 1.02, 1.18, 0.96][s],
-            PhraseForm::CallResponse => [0.92, 1.12, 0.98, 1.08][s],
-            PhraseForm::BuildReturn => [0.78, 0.98, 1.22, 0.92][s],
-            PhraseForm::ThemeVar => [0.86, 1.00, 1.15, 0.94][s],
+            PhraseForm::ThemeReturn => [0.86, 1.00, 1.24, 1.02][s],
+            PhraseForm::CallResponse => [0.90, 1.12, 1.20, 1.04][s],
+            PhraseForm::BuildReturn => [0.76, 0.98, 1.28, 1.02][s],
+            PhraseForm::ThemeVar => [0.84, 1.00, 1.22, 1.00][s],
         };
         let d = evolution_depth.clamp(0.0, 1.0);
         1.0 + (base - 1.0) * d
     }
 
-    /// Which thematic variant to play in section `s` (0 = Home A, 1 = Varied A', 2 = Contrast B).
+    /// Which thematic variant to play in section `s` (0 = Home A, 1 = Varied A', 2 = Contrast/Chorus B).
     pub fn section_theme_variant(&self, section: usize) -> usize {
         match *self {
             PhraseForm::ThemeReturn => [0, 1, 2, 0][section % 4],
@@ -151,6 +153,17 @@ impl Arrangement {
             0
         } else {
             self.chord_progression[step % self.chord_progression.len()]
+        }
+    }
+
+    /// Number of chord bars spanned by one macro song section (`A`, `A'`, `B`, `A''`).
+    /// When the render is long enough (>= 6 bars at 4 beats/chord), each section spans 2 bars
+    /// for a genuine 8-bar multi-section song journey!
+    pub fn bars_per_macro_section(&self, total_bars: usize) -> usize {
+        if self.beats_per_chord < 6.0 && total_bars >= 6 {
+            2
+        } else {
+            1
         }
     }
 

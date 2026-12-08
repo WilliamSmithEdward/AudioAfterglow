@@ -105,13 +105,30 @@ macro_curve = "steady"
 [voices.generator]
 type = "beat_slicer"
 steps = 16
-subdivision_beats = 0.5
+subdivision_beats = 0.25
 euclidean_pulses = 9
 pattern_seed = 2048
 reverse_chance = 0.06
 pitch_jitter_semitones = 0.0
-slice_fade_ms = 14.0
-stutter_chance = 0.04
+slice_fade_ms = 15.0
+stutter_chance = 0.08
+
+[[voices]]
+name = "sunset_dna_shimmer"
+role = "atmosphere"
+source_id = 0
+stem = "harmonic"
+gain_db = -3.0
+pan = 0.16
+macro_curve = "steady"
+
+[voices.generator]
+type = "spectral_stretch"
+stretch = 3.6
+phase_randomness = 0.75
+shimmer_octave_mix = 0.16
+bin_smear = 2
+offset_ratio = 0.15
 
 [[master_chain]]
 type = "tape_warmth"

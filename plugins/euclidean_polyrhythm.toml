@@ -1,6 +1,6 @@
 name = "euclidean_polyrhythm"
 description = "Euclidean beat-sliced percussive architecture with sidechained harmonic pad and deep analog sub"
-spawn_weight = 1.3
+spawn_weight = 0.50
 tags = ["groove", "polyrhythm", "kinetic", "sliced"]
 preferred_scale = "source_detected"
 tempo_mult_choices = [1.0, 1.125, 1.25]

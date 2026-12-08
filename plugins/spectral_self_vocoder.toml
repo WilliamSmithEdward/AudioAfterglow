@@ -1,6 +1,6 @@
 name = "spectral_self_vocoder"
 description = "Self-DNA spectral cross-synthesis imprinting offset rhythmic envelopes onto stretched harmonic bodies"
-spawn_weight = 1.15
+spawn_weight = 0.45
 tags = ["vocoder", "experimental", "hybrid", "alien"]
 preferred_scale = "source_detected"
 tempo_mult_choices = [0.75, 1.0, 1.25]
