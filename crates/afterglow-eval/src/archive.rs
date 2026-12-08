@@ -112,8 +112,15 @@ impl GravityArchive {
         let mut sorted: Vec<&ArchiveEntry> = self.cells.values().collect();
         sorted.sort_by(|a, b| b.eval.total_fitness.total_cmp(&a.eval.total_fitness));
 
-        // Consider a generous pool of strong elites so every curated song is genuinely distinct!
-        let pool_len = (count * 8).clamp(count, sorted.len());
+        // Consider a generous pool of strong elites above a quality floor (>= 84% of best fitness)
+        // so low-scoring messy tracks never sneak into a curated listening batch just for novelty!
+        let best_fit = sorted[0].eval.total_fitness;
+        let quality_floor = best_fit * 0.84;
+        let high_quality_count = sorted
+            .iter()
+            .take_while(|e| e.eval.total_fitness >= quality_floor)
+            .count();
+        let pool_len = high_quality_count.max(count).min(count * 8).min(sorted.len());
         let pool = &sorted[..pool_len];
 
         let mut picked: Vec<&ArchiveEntry> = Vec::with_capacity(count);

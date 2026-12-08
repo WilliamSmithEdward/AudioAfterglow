@@ -770,17 +770,21 @@ fn reduce_and_score(
         dna_sweet_spot,
     };
 
-    let warmth_brightness = ((spectral_centroid_hz.max(180.0).ln() - 180.0f32.ln())
-        / (3600.0f32.ln() - 180.0f32.ln()))
+    // Calibrate 4D MAP-Elites coordinates across the real acoustic span of clean full-band songs
+    // so warm analog synth chords, crystalline modal harps, chill downtempo & kinetic grooves each
+    // occupy their own dedicated gravity wells instead of colliding in 2 crowded center cells!
+    let warmth_brightness = ((spectral_centroid_hz.max(220.0).ln() - 220.0f32.ln())
+        / (1900.0f32.ln() - 220.0f32.ln()))
     .clamp(0.0, 1.0);
-    let groove_pulse = (groove_periodicity * 0.72 + (onset_density_hz / 6.0).min(1.0) * 0.28)
+    let groove_pulse = (groove_periodicity * 0.78 + (onset_density_hz / 4.5).min(1.0) * 0.22)
         .clamp(0.0, 1.0);
-    let harmonic_clarity = (harmonic_ratio * 0.42
+    let raw_clarity = harmonic_ratio * 0.44
         + melodic_motion * 0.28
-        + (1.0 - spectral_flatness) * 0.18
-        + (1.0 - mud_ratio) * 0.12)
-        .clamp(0.0, 1.0);
-    let dna_divergence = (0.60 * overall_div + 0.40 * (1.0 - dna_chroma_sim).max(0.0)).clamp(0.0, 1.0);
+        + (1.0 - spectral_flatness) * 0.16
+        + (1.0 - mud_ratio) * 0.12;
+    let harmonic_clarity = ((raw_clarity - 0.36) / 0.44).clamp(0.0, 1.0);
+    let raw_div = 0.60 * overall_div + 0.40 * (1.0 - dna_chroma_sim).max(0.0);
+    let dna_divergence = ((raw_div - 0.24) / 0.48).clamp(0.0, 1.0);
 
     let coords = GravityCoords {
         warmth_brightness,

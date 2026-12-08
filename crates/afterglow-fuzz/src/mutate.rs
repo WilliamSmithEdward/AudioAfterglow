@@ -361,15 +361,24 @@ fn random_voice_for_role(
 }
 
 fn weighted_pick_idx(weights: &[f32], rng: &mut DeterministicRng) -> usize {
-    let sum: f32 = weights.iter().map(|&w| w.max(0.05)).sum();
+    let sum: f32 = weights.iter().map(|&w| w.max(0.0)).sum();
+    if sum <= 1e-6 {
+        return 0;
+    }
     let mut t = rng.f32() * sum;
     for (i, &w) in weights.iter().enumerate() {
-        t -= w.max(0.05);
+        if w <= 0.0 {
+            continue;
+        }
+        t -= w;
         if t <= 0.0 {
             return i;
         }
     }
-    weights.len().saturating_sub(1)
+    weights
+        .iter()
+        .rposition(|&w| w > 0.0)
+        .unwrap_or(0)
 }
 
 fn random_generator_for_role(
@@ -398,7 +407,7 @@ fn random_generator_for_role(
         VoiceRole::Harmony => [0.0f32, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 3.0, 0.0],
         VoiceRole::Bass => [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.85, 0.0, 0.0, 4.2],
         VoiceRole::Rhythm => [0.0f32, 5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        VoiceRole::Atmosphere => [1.75f32, 0.0, 1.55, 1.85, 0.0, 0.55, 0.0, 0.0, 0.0, 0.0],
+        VoiceRole::Atmosphere => [1.45f32, 0.0, 0.85, 2.75, 0.0, 0.20, 0.0, 0.0, 0.0, 0.0],
     };
     let fallback_idx = match role {
         VoiceRole::Melody => 7,
@@ -466,14 +475,14 @@ fn random_generator_for_role(
             }
         }
         2 => GeneratorNode::GranularCloud {
-            grain_ms: rng.range_f32(75.0, 260.0),
-            density_hz: rng.range_f32(7.0, 24.0),
-            scatter: rng.range_f32(0.10, 0.65),
+            grain_ms: rng.range_f32(130.0, 280.0),
+            density_hz: rng.range_f32(6.0, 16.0),
+            scatter: rng.range_f32(0.08, 0.34),
             pitch_semitones: *rng.choose(&[-5.0f32, 0.0, 0.0, 7.0, 12.0]).unwrap_or(&0.0),
-            harmonic_snap: rng.chance(0.88),
-            reverse_chance: rng.range_f32(0.0, 0.35),
-            stereo_spread: rng.range_f32(0.35, 0.85),
-            drift_speed: rng.range_f32(0.15, 0.85),
+            harmonic_snap: true,
+            reverse_chance: rng.range_f32(0.0, 0.22),
+            stereo_spread: rng.range_f32(0.40, 0.82),
+            drift_speed: rng.range_f32(0.12, 0.55),
         },
         3 => GeneratorNode::SpectralStretch {
             stretch: rng.range_f32(2.0, 7.0),
@@ -499,7 +508,7 @@ fn random_generator_for_role(
                 carrier_offset_beats: rng.range_usize(1, 16) as f32 * 0.5,
                 carrier_rate: *rng.choose(&carrier_rates).unwrap_or(&1.0),
                 bands: *rng.choose(&[16usize, 20, 24]).unwrap_or(&20),
-                env_smooth_ms: rng.range_f32(20.0, 95.0),
+                env_smooth_ms: rng.range_f32(55.0, 125.0),
             }
         }
         6 => GeneratorNode::SubHarmonicPulse {
@@ -554,11 +563,13 @@ fn random_effect(role: VoiceRole, taste: &TasteProfile, rng: &mut DeterministicR
         "dynamic_pump",
         "iterative_drift",
     ];
-    // Favor lush musical space/warmth/modulation; keep SVF rare & smooth on Melody to prevent nasal whine!
+    // Keep Rhythm & Bass clean and cohesive (zero metallic tuned_comb or choppy decimate on drums!);
+    // favor lush musical space/warmth/modulation on Melody, Harmony & Atmosphere!
     let mut weights = match role {
-        VoiceRole::Bass => [1.1f32, 1.4, 0.05, 0.05, 0.05, 0.15, 0.05, 0.05, 0.6, 0.8, 0.1],
-        VoiceRole::Melody => [0.28f32, 1.45, 0.35, 1.85, 1.80, 1.55, 0.12, 0.22, 0.90, 0.45, 0.40],
-        _ => [0.85f32, 1.40, 0.50, 1.55, 1.65, 1.45, 0.18, 0.28, 0.90, 0.68, 0.45],
+        VoiceRole::Bass => [1.0f32, 1.5, 0.0, 0.0, 0.0, 0.12, 0.0, 0.0, 0.55, 0.75, 0.05],
+        VoiceRole::Rhythm => [0.55f32, 2.2, 0.0, 0.35, 1.45, 0.45, 0.0, 0.0, 1.10, 0.30, 0.0],
+        VoiceRole::Melody => [0.25f32, 1.45, 0.25, 1.90, 1.85, 1.55, 0.05, 0.18, 0.90, 0.35, 0.35],
+        _ => [0.75f32, 1.45, 0.30, 1.60, 1.75, 1.50, 0.08, 0.22, 0.95, 0.65, 0.40],
     };
     for (i, name) in names.iter().enumerate() {
         if let Some(&b) = taste.operator_biases.get(*name) {
